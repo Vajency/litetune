@@ -85,6 +85,7 @@ mod tests {
             track_no: Some(1),
             year: Some(2020),
             duration_ms: 123_000,
+            genre: "Rock".into(),
         }]);
         let pl = lib.create_playlist("Favourites");
         assert!(lib.add_to_playlist(&pl, "C:/Music/a.mp3"));
@@ -119,6 +120,7 @@ mod tests {
             track_no: None,
             year: None,
             duration_ms: 1000,
+            genre: "Unknown Genre".into(),
         };
         lib.set_tracks(vec![t("a"), t("b"), t("c")]);
         let pl = lib.create_playlist("  Road Trip ");

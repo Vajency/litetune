@@ -1,4 +1,4 @@
-use crate::model::{Track, UNKNOWN_ALBUM, UNKNOWN_ARTIST};
+use crate::model::{Track, UNKNOWN_ALBUM, UNKNOWN_ARTIST, UNKNOWN_GENRE};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::PictureType;
 use lofty::prelude::Accessor;
@@ -45,6 +45,7 @@ pub fn read_track(path: &Path) -> Track {
         track_no: None,
         year: None,
         duration_ms: 0,
+        genre: UNKNOWN_GENRE.to_string(),
     };
 
     let Ok(tagged) = lofty::read_from_path(path) else {
@@ -65,6 +66,9 @@ pub fn read_track(path: &Path) -> Track {
         }
         track.track_no = tag.track();
         track.year = tag.date().map(|d| d.year as u32);
+        if let Some(genre) = clean(tag.genre().as_deref()) {
+            track.genre = genre;
+        }
     }
 
     track
