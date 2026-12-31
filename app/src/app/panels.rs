@@ -200,6 +200,15 @@ impl LiteTuneApp {
                             {
                                 nav = Some(Nav::Repeat);
                             }
+                            if ui
+                                .selectable_label(self.lib.autoplay, "Autoplay")
+                                .on_hover_text(
+                                    "Keep playing after the queue ends: same artist, then album, then genre, then the rest of the library.",
+                                )
+                                .clicked()
+                            {
+                                nav = Some(Nav::Autoplay);
+                            }
                         });
 
                         let fallback_dur = current_track
@@ -297,6 +306,10 @@ impl LiteTuneApp {
                     Repeat::One => Repeat::Off,
                 };
                 self.queue.set_repeat(next);
+            }
+            Some(Nav::Autoplay) => {
+                self.lib.autoplay = !self.lib.autoplay;
+                self.save();
             }
             None => {}
         }
