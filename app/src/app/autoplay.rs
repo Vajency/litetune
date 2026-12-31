@@ -10,7 +10,8 @@ impl LiteTuneApp {
             self.play_id(&next);
             return;
         }
-        if self.lib.autoplay {
+        // Autoplay only follows local tracks.
+        if self.lib.autoplay && !litetune_core::is_online_id(id) {
             self.autoplay_fill(id);
         }
     }

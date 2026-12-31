@@ -65,6 +65,7 @@ impl LiteTuneApp {
                     .filter(|g| matches_query(&[&g.artist], &self.search))
                     .collect();
             }
+            Tab::Search => {}
             Tab::Playlists => {
                 if let Some(pid) = self.selected_playlist.clone() {
                     self.view_ids = if self.lib.playlist(&pid).is_some() {
