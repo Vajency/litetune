@@ -44,6 +44,9 @@ pub struct Library {
     /// Autoplay: keep playing after the queue ends.
     #[serde(default)]
     pub autoplay: bool,
+    /// Path to yt-dlp.exe set by the user. Empty means auto-find.
+    #[serde(default)]
+    pub yt_dlp_path: String,
 }
 
 fn default_volume() -> f32 {
@@ -58,6 +61,7 @@ impl Default for Library {
             playlists: Vec::new(),
             volume: default_volume(),
             autoplay: false,
+            yt_dlp_path: String::new(),
         }
     }
 }
