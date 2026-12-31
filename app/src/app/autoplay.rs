@@ -1,0 +1,42 @@
+//! Autoplay: keep playing after the queue ends.
+use super::*;
+
+impl LiteTuneApp {
+    pub(super) fn on_track_ended(&mut self, id: &str) {
+        if self.queue.current_id() != Some(id) {
+            return;
+        }
+        if let Some(next) = self.queue.advance(true) {
+            self.play_id(&next);
+            return;
+        }
+        if self.lib.autoplay {
+            self.autoplay_fill(id);
+        }
+    }
+
+    /// Queue ran out with autoplay on: add fitting tracks and keep playing.
+    fn autoplay_fill(&mut self, last_id: &str) {
+        self.autoplay_seed = self
+            .autoplay_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let ids = pick_autoplay(
+            &self.lib.tracks,
+            Some(last_id),
+            &self.recent_played,
+            AUTOPLAY_BATCH,
+            self.autoplay_seed ^ now,
+        );
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(next) = self.queue.extend(&ids) {
+            self.play_id(&next);
+        }
+    }
+}

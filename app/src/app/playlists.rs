@@ -1,11 +1,14 @@
 //! Playlist management view.
 use super::*;
+use litetune_core::missing_to_text;
 
 impl LiteTuneApp {
     pub(super) fn playlists_view(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_size();
         let mut new_clicked = false;
         let mut select: Option<String> = None;
+        let mut import_clicked = false;
+        let mut open_missing = false;
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(220.0, avail.y),
@@ -21,6 +24,26 @@ impl LiteTuneApp {
                             new_clicked = true;
                         }
                     });
+                    ui.add_space(4.0);
+                    if ui
+                        .button("Import from Spotify")
+                        .on_hover_text(
+                            "Pick an Exportify CSV file or a Spotify data request JSON file. No login and no internet needed.",
+                        )
+                        .clicked()
+                    {
+                        import_clicked = true;
+                    }
+                    if !self.import_missing.is_empty()
+                        && ui
+                            .button(format!(
+                                "Missing from Spotify import ({})",
+                                self.import_missing.len()
+                            ))
+                            .clicked()
+                    {
+                        open_missing = true;
+                    }
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .id_salt("playlists_list")
@@ -120,9 +143,9 @@ impl LiteTuneApp {
                         )
                         .color(MUTED),
                     );
-                    return;
+                } else {
+                    self.track_list(ui, Some(&pid));
                 }
-                self.track_list(ui, Some(&pid));
 
                 if delete {
                     self.lib.delete_playlist(&pid);
@@ -150,6 +173,73 @@ impl LiteTuneApp {
             self.selected_playlist = Some(pid);
             self.renaming = None;
             self.view_dirty = true;
+        }
+        if open_missing {
+            self.show_missing = true;
+        }
+        if import_clicked {
+            self.import_from_spotify();
+        }
+        if self.show_missing {
+            self.missing_window(ui);
+        }
+    }
+
+    /// Window with the tracks that a Spotify import could not find locally.
+    fn missing_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut open = true;
+        let mut copy = false;
+        let mut clear = false;
+        let count = self.import_missing.len();
+        egui::Window::new("Missing from Spotify import")
+            .open(&mut open)
+            .resizable(true)
+            .collapsible(false)
+            .default_size([440.0, 340.0])
+            .show(&ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{count} imported rows did not match a track in your library."
+                    ))
+                    .color(MUTED)
+                    .size(12.0),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Copy list").clicked() {
+                        copy = true;
+                    }
+                    if ui.button("Clear list").clicked() {
+                        clear = true;
+                    }
+                });
+                ui.separator();
+                if count == 0 {
+                    ui.label(RichText::new("The list is empty.").color(MUTED));
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        for row in &self.import_missing {
+                            let line = if row.album.is_empty() {
+                                format!("{} - {}", row.artist, row.title)
+                            } else {
+                                format!("{} - {} ({})", row.artist, row.title, row.album)
+                            };
+                            ui.add(egui::Label::new(RichText::new(line).size(12.5).color(TEXT)));
+                        }
+                    });
+            });
+        if copy {
+            ctx.copy_text(missing_to_text(&self.import_missing));
+            self.flash("Missing list copied to the clipboard.");
+        }
+        if clear {
+            self.import_missing.clear();
+        }
+        if !open {
+            self.show_missing = false;
         }
     }
 }
