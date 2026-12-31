@@ -8,8 +8,9 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use litetune_core::{
-    format_time, load_library, matches_query, read_cover, save_library, scan_folders, AlbumGroup,
-    ArtistGroup, Library, Queue, Repeat, Track,
+    format_time, load_library, matches_query, pick_autoplay, read_cover, save_library,
+    scan_folders, AlbumGroup, ArtistGroup, ImportRow, Library, Queue, Repeat, Track,
+    BATCH as AUTOPLAY_BATCH, RECENT_LIMIT,
 };
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -77,6 +78,7 @@ enum Nav {
     Prev,
     Shuffle,
     Repeat,
+    Autoplay,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -123,10 +125,17 @@ pub struct LiteTuneApp {
     show_queue: bool,
     message: Option<(String, Instant)>,
 
+    import_missing: Vec<ImportRow>,
+    show_missing: bool,
+    recent_played: Vec<String>,
+    autoplay_seed: u64,
+
     _hotkeys: Option<GlobalHotKeyManager>,
     hotkey_ids: Vec<(u32, HotkeyAction)>,
 }
 
+mod autoplay;
+mod import;
 mod panels;
 mod playlists;
 mod ui;
@@ -172,6 +181,10 @@ impl LiteTuneApp {
             seeking: None,
             show_queue: false,
             message: None,
+            import_missing: Vec::new(),
+            show_missing: false,
+            recent_played: Vec::new(),
+            autoplay_seed: 0x9E37_79B9_7F4A_7C15,
             _hotkeys: hotkeys,
             hotkey_ids,
         }
@@ -248,14 +261,7 @@ impl LiteTuneApp {
     fn poll_audio_events(&mut self) {
         loop {
             match self.audio.events().try_recv() {
-                Ok(Event::Ended(id)) => {
-                    if self.queue.current_id() == Some(id.as_str()) {
-                        match self.queue.advance(true) {
-                            Some(next) => self.play_id(&next),
-                            None => {}
-                        }
-                    }
-                }
+                Ok(Event::Ended(id)) => self.on_track_ended(&id),
                 Ok(Event::Error(msg)) => self.flash(msg),
                 Err(_) => break,
             }
@@ -290,6 +296,11 @@ impl LiteTuneApp {
             let duration = track.duration_ms;
             self.audio.load(id.to_string(), path, duration);
             self.seeking = None;
+            self.recent_played.push(id.to_string());
+            let extra = self.recent_played.len().saturating_sub(RECENT_LIMIT);
+            if extra > 0 {
+                self.recent_played.drain(..extra);
+            }
         }
     }
 
