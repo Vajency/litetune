@@ -62,6 +62,10 @@ jobs:
               request JSON files. No login, no API keys, no network.
             - Autoplay: keeps playing when the queue ends, using same artist,
               album, genre and then the rest of the library.
+            - Search YouTube and play the audio in the app. Needs yt-dlp, a free
+              tool you put next to litetune.exe or set in Search > yt-dlp
+              settings (https://github.com/yt-dlp/yt-dlp/releases). This is
+              unofficial and can stop working when YouTube changes.
             - Volume control, keyboard media keys, and a now playing bar with
               album art.
 
@@ -70,6 +74,7 @@ jobs:
             2. Unzip it.
             3. Run litetune.exe.
             4. Click "Add folder" and pick a folder with music.
+            5. For YouTube search, put yt-dlp.exe next to litetune.exe.
 
             Needs Windows 10 or newer, 64-bit. MIT license.
           files: litetune-windows-x64.zip

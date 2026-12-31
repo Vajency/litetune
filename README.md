@@ -16,6 +16,7 @@ interface, dark theme.
 - Create, rename, delete and edit playlists.
 - Import playlists from Spotify export files (see below).
 - Autoplay: keep playing after the queue ends (see below).
+- Search YouTube and play the audio in the app (see below). Needs yt-dlp.
 - Volume control and keyboard media keys (play/pause, next, previous, stop).
 - Now playing bar with album art, title, artist and album.
 - Reads basic tags: title, artist, album, genre, track number, year, duration
@@ -67,6 +68,39 @@ analyse audio, does not write tags and does not use the network.
 Note: with Repeat set to All, the queue never ends, so Autoplay waits until
 you turn Repeat off.
 
+## Search YouTube
+
+The **Search** tab finds songs on YouTube and plays the audio in LiteTune. The
+online tracks use the same queue, volume, seek and next/previous controls as
+local tracks. You can mix local and online tracks in one queue.
+
+This feature uses **yt-dlp**, a free tool that downloads audio from YouTube.
+It is **unofficial**: it is not connected to YouTube or Google, and it can
+stop working when YouTube changes. LiteTune does not download video, only
+audio.
+
+Setup:
+
+1. Download `yt-dlp.exe` from https://github.com/yt-dlp/yt-dlp/releases
+2. Put it next to `litetune.exe`, or set the path in **Search** >
+   **yt-dlp settings**.
+3. LiteTune looks for yt-dlp in this order: the path in settings, then next to
+   `litetune.exe`, then on `PATH`.
+
+How to use it:
+
+1. Open the **Search** tab.
+2. Type a song or artist and press **Search** (or click Search).
+3. Double-click a result to play it, or click **Add to queue**.
+
+Audio files are saved in `%LOCALAPPDATA%\LiteTune\cache`. The folder is kept
+under 500 MB; the oldest files are deleted first. The last 20 played tracks
+rule and autoplay only apply to local tracks: autoplay does not start after an
+online track.
+
+If yt-dlp is missing, the Search tab says so and shows the download page. If a
+search or a play fails, LiteTune shows one short message and keeps running.
+
 ## Screenshots
 
 _Screenshots will be added here._
@@ -109,6 +143,8 @@ LiteTune saves its library data in `%APPDATA%\LiteTune\library.json`.
 - `rodio` and `symphonia` for audio decoding and playback.
 - `lofty` for reading tags and cover art.
 - `global-hotkey` for media keys.
+- `yt-dlp` (external program, not bundled) for online search and audio
+  download.
 
 ## License
 
