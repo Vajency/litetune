@@ -36,8 +36,7 @@ impl LiteTuneApp {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for (i, id) in self.queue.items().iter().enumerate() {
                             let title = self
-                                .lib
-                                .track_by_id(id)
+                                .track_info(id)
                                 .map(|t| t.title.clone())
                                 .unwrap_or_else(|| "Missing track".to_string());
                             let is_current = current_idx == Some(i);
@@ -86,10 +85,7 @@ impl LiteTuneApp {
     pub(super) fn bottom_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let status = self.audio.status();
-        let current_track = status
-            .track_id
-            .as_ref()
-            .and_then(|id| self.lib.track_by_id(id).cloned());
+        let current_track = status.track_id.as_ref().and_then(|id| self.track_info(id));
         if let Some(track) = &current_track {
             self.ensure_cover(&ctx, &track.id);
         }
