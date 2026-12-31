@@ -130,6 +130,7 @@ pub struct LiteTuneApp {
 mod panels;
 mod playlists;
 mod ui;
+mod view;
 mod widgets;
 
 use self::widgets::{setup_hotkeys, setup_theme, sort_tracks};
@@ -376,3 +377,72 @@ impl LiteTuneApp {
             }
         }
     }
+
+    fn ensure_cover(&mut self, ctx: &egui::Context, id: &str) {
+        if self.cover.as_ref().map(|(i, _)| i == id).unwrap_or(false)
+            || self.cover_tried.as_deref() == Some(id)
+        {
+            return;
+        }
+        self.cover_tried = Some(id.to_string());
+        self.cover = None;
+        let Some(track) = self.lib.track_by_id(id) else {
+            return;
+        };
+        let Some(bytes) = read_cover(&track.path) else {
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            return;
+        };
+        let thumb = img.thumbnail(256, 256).to_rgba8();
+        let size = [thumb.width() as usize, thumb.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+        let texture = ctx.load_texture(format!("cover-{id}"), color, TextureOptions::LINEAR);
+        self.cover = Some((id.to_string(), texture));
+    }
+}
+
+impl eframe::App for LiteTuneApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_hotkeys();
+        self.poll_audio_events();
+        self.poll_scan();
+        self.refresh_view_if_needed();
+
+        // Keyboard shortcuts when no text field has focus.
+        if !ctx.egui_wants_keyboard_input() {
+            let (space, next, prev) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::MediaTrackNext),
+                    i.key_pressed(egui::Key::MediaTrackPrevious),
+                )
+            });
+            if space {
+                self.toggle_pause();
+            }
+            if next {
+                self.next_track();
+            }
+            if prev {
+                self.prev_track();
+            }
+        }
+
+        self.top_bar(ui);
+        self.bottom_bar(ui);
+        if self.show_queue {
+            self.queue_panel(ui);
+        }
+        self.central(ui);
+
+        let playing = self.audio.status().playing || self.scanning;
+        ctx.request_repaint_after(if playing {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(500)
+        });
+    }
+}
