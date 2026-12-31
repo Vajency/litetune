@@ -1,3 +1,4 @@
+use crate::online::{ChildSlot, OnlineResult, YT_DLP_URL};
 use crate::player::{Audio, Event};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
@@ -8,11 +9,14 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use litetune_core::{
-    format_time, load_library, matches_query, pick_autoplay, read_cover, save_library,
-    scan_folders, AlbumGroup, ArtistGroup, ImportRow, Library, Queue, Repeat, Track,
+    find_yt_dlp, format_time, load_library, matches_query, pick_autoplay, read_cover, save_library,
+    scan_folders, AlbumGroup, ArtistGroup, ImportRow, Library, OnlineTrack, Queue, Repeat, Track,
     BATCH as AUTOPLAY_BATCH, RECENT_LIMIT,
 };
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const BG: Color32 = Color32::from_rgb(17, 17, 19);
@@ -31,6 +35,7 @@ enum Tab {
     Albums,
     Artists,
     Playlists,
+    Search,
 }
 
 impl Tab {
@@ -40,6 +45,7 @@ impl Tab {
             Tab::Albums => "Albums",
             Tab::Artists => "Artists",
             Tab::Playlists => "Playlists",
+            Tab::Search => "Search",
         }
     }
 }
@@ -130,14 +136,32 @@ pub struct LiteTuneApp {
     recent_played: Vec<String>,
     autoplay_seed: u64,
 
+    // Online search and playback (yt-dlp).
+    online: HashMap<String, OnlineTrack>,
+    yt_dlp: Option<PathBuf>,
+    ytdlp_path_edit: String,
+    show_ytdlp_settings: bool,
+    search_query: String,
+    search_results: Vec<OnlineTrack>,
+    searching: bool,
+    search_error: Option<String>,
+    search_rx: Option<Receiver<Result<Vec<OnlineTrack>, String>>>,
+    search_slot: ChildSlot,
+    online_slot: ChildSlot,
+    online_rx: Option<Receiver<OnlineResult>>,
+    online_pending: Option<String>,
+
     _hotkeys: Option<GlobalHotKeyManager>,
     hotkey_ids: Vec<(u32, HotkeyAction)>,
 }
 
 mod autoplay;
 mod import;
+mod online;
 mod panels;
+mod playback;
 mod playlists;
+mod search;
 mod ui;
 mod view;
 mod widgets;
@@ -155,7 +179,7 @@ impl LiteTuneApp {
         };
         let audio = Audio::new(volume);
         let (hotkeys, hotkey_ids) = setup_hotkeys();
-        Self {
+        let mut app = Self {
             lib,
             queue: Queue::new(),
             audio,
@@ -185,9 +209,25 @@ impl LiteTuneApp {
             show_missing: false,
             recent_played: Vec::new(),
             autoplay_seed: 0x9E37_79B9_7F4A_7C15,
+            online: HashMap::new(),
+            yt_dlp: None,
+            ytdlp_path_edit: String::new(),
+            show_ytdlp_settings: false,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            searching: false,
+            search_error: None,
+            search_rx: None,
+            search_slot: ChildSlot::new(),
+            online_slot: ChildSlot::new(),
+            online_rx: None,
+            online_pending: None,
             _hotkeys: hotkeys,
             hotkey_ids,
-        }
+        };
+        app.ytdlp_path_edit = app.lib.yt_dlp_path.clone();
+        app.refresh_ytdlp();
+        app
     }
 
     fn flash(&mut self, text: impl Into<String>) {
@@ -288,61 +328,6 @@ impl LiteTuneApp {
         }
     }
 
-    // ---------- playback ----------
-
-    fn play_id(&mut self, id: &str) {
-        if let Some(track) = self.lib.track_by_id(id) {
-            let path = track.path.clone();
-            let duration = track.duration_ms;
-            self.audio.load(id.to_string(), path, duration);
-            self.seeking = None;
-            self.recent_played.push(id.to_string());
-            let extra = self.recent_played.len().saturating_sub(RECENT_LIMIT);
-            if extra > 0 {
-                self.recent_played.drain(..extra);
-            }
-        }
-    }
-
-    fn play_list(&mut self, ids: Vec<String>, start: usize) {
-        if ids.is_empty() || start >= ids.len() {
-            return;
-        }
-        let shuffle = self.queue.shuffle();
-        self.queue.set_items(ids, Some(start), shuffle);
-        if let Some(id) = self.queue.current_id().map(|s| s.to_string()) {
-            self.play_id(&id);
-        }
-    }
-
-    fn toggle_pause(&mut self) {
-        let status = self.audio.status();
-        if status.track_id.is_some() {
-            self.audio.toggle_pause();
-        } else if let Some(id) = self.queue.current_id().map(|s| s.to_string()) {
-            self.play_id(&id);
-        } else if let Some(first) = self.view_ids.first().cloned() {
-            self.play_list(self.view_ids.clone(), 0);
-            let _ = first;
-        }
-    }
-
-    fn next_track(&mut self) {
-        if let Some(id) = self.queue.advance(false) {
-            self.play_id(&id);
-        }
-    }
-
-    fn prev_track(&mut self) {
-        if let Some(id) = self.queue.previous() {
-            self.play_id(&id);
-        }
-    }
-
-    fn stop_playback(&mut self) {
-        self.audio.stop();
-    }
-
     fn apply_row_action(&mut self, action: RowAction, index: usize) {
         let Some(id) = self.view_ids.get(index).cloned() else {
             return;
@@ -420,6 +405,8 @@ impl eframe::App for LiteTuneApp {
         self.poll_hotkeys();
         self.poll_audio_events();
         self.poll_scan();
+        self.poll_search();
+        self.poll_online();
         self.refresh_view_if_needed();
 
         // Keyboard shortcuts when no text field has focus.
@@ -449,11 +436,22 @@ impl eframe::App for LiteTuneApp {
         }
         self.central(ui);
 
-        let playing = self.audio.status().playing || self.scanning;
+        let playing = self.audio.status().playing
+            || self.scanning
+            || self.searching
+            || self.online_pending.is_some();
         ctx.request_repaint_after(if playing {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(500)
         });
+    }
+}
+
+impl Drop for LiteTuneApp {
+    fn drop(&mut self) {
+        // Kill any running yt-dlp process when the app closes.
+        self.online_slot.kill();
+        self.search_slot.kill();
     }
 }
