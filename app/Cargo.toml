@@ -1,0 +1,21 @@
+[package]
+name = "litetune"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight local music player for Windows"
+
+[[bin]]
+name = "litetune"
+path = "src/main.rs"
+
+[dependencies]
+litetune-core = { path = "../core" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.38"
+rodio = { version = "0.23", default-features = false, features = ["symphonia-all", "playback"] }
+global-hotkey = "0.11"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

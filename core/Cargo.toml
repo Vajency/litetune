@@ -1,0 +1,12 @@
+[package]
+name = "litetune-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Core library, queue and playlist logic for LiteTune"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lofty = "0.26"
+walkdir = "3"
