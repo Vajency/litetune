@@ -261,6 +261,29 @@ impl Queue {
         Some(self.items[next].clone())
     }
 
+    /// Append tracks chosen by autoplay and move to the first of them.
+    /// Returns the id to play, or None when nothing was appended.
+    pub fn extend(&mut self, ids: &[String]) -> Option<String> {
+        if ids.is_empty() {
+            return None;
+        }
+        let start = self.items.len();
+        self.items.extend(ids.iter().cloned());
+        self.played.resize(self.items.len(), false);
+        if self.shuffle {
+            // Do not jump back into the old part of the queue in shuffle mode.
+            for p in self.played[..start].iter_mut() {
+                *p = true;
+            }
+        }
+        if self.current.is_none() {
+            self.current = Some(start);
+            self.played[start] = true;
+            return Some(self.items[start].clone());
+        }
+        self.advance(false)
+    }
+
     /// Go back in history, or restart the current track when there is no history.
     pub fn previous(&mut self) -> Option<String> {
         let cur = self.current?;
@@ -380,5 +403,27 @@ mod tests {
         q.jump_to(2);
         assert_eq!(q.current_id(), Some("t2"));
         assert_eq!(q.previous().as_deref(), Some("t0"));
+    }
+
+    #[test]
+    fn extend_moves_to_new_tracks() {
+        let mut q = Queue::new();
+        q.set_items(ids(2), Some(0), false);
+        assert_eq!(q.advance(true).as_deref(), Some("t1"));
+        assert_eq!(q.advance(true), None);
+        let new_ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(q.extend(&new_ids).as_deref(), Some("a"));
+        assert_eq!(q.advance(true).as_deref(), Some("b"));
+        assert_eq!(q.advance(true), None);
+        assert_eq!(q.extend(&[]), None);
+
+        // Shuffle: new tracks are picked before the old ones come back.
+        let mut q = Queue::new();
+        q.set_seed(99);
+        q.set_items(ids(2), Some(0), true);
+        assert_eq!(q.advance(true).as_deref(), Some("t1"));
+        assert_eq!(q.advance(true), None);
+        let next = q.extend(&["a".to_string(), "b".to_string()]).unwrap();
+        assert!(next == "a" || next == "b", "{next}");
     }
 }
