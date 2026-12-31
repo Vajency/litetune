@@ -3,6 +3,7 @@
 
 pub mod autoplay;
 pub mod model;
+pub mod online;
 pub mod queue;
 pub mod scan;
 pub mod spotify;
@@ -12,6 +13,7 @@ pub mod util;
 
 pub use autoplay::*;
 pub use model::*;
+pub use online::*;
 pub use queue::*;
 pub use scan::*;
 pub use spotify::*;
