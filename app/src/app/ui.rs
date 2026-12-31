@@ -14,7 +14,7 @@ impl LiteTuneApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("LiteTune").strong().size(18.0).color(ACCENT));
                     ui.add_space(6.0);
-                    for tab in [Tab::Tracks, Tab::Albums, Tab::Artists, Tab::Playlists] {
+                    for tab in [Tab::Tracks, Tab::Albums, Tab::Artists, Tab::Playlists, Tab::Search] {
                         if ui.selectable_label(self.tab == tab, tab.label()).clicked() {
                             self.tab = tab;
                             self.view_dirty = true;
@@ -56,6 +56,10 @@ impl LiteTuneApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(10)))
             .show(ui, |ui| {
+                if self.tab == Tab::Search {
+                    self.search_view(ui);
+                    return;
+                }
                 if self.lib.folders.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(80.0);
@@ -80,6 +84,7 @@ impl LiteTuneApp {
                     Tab::Albums => self.albums_view(ui),
                     Tab::Artists => self.artists_view(ui),
                     Tab::Playlists => self.playlists_view(ui),
+                    Tab::Search => self.search_view(ui),
                 }
             });
     }
