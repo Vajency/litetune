@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 pub const UNKNOWN_ALBUM: &str = "Unknown Album";
+pub const UNKNOWN_GENRE: &str = "Unknown Genre";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Track {
@@ -15,6 +16,12 @@ pub struct Track {
     pub track_no: Option<u32>,
     pub year: Option<u32>,
     pub duration_ms: u64,
+    #[serde(default = "default_genre")]
+    pub genre: String,
+}
+
+fn default_genre() -> String {
+    UNKNOWN_GENRE.to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +41,9 @@ pub struct Library {
     pub playlists: Vec<Playlist>,
     #[serde(default = "default_volume")]
     pub volume: f32,
+    /// Autoplay: keep playing after the queue ends.
+    #[serde(default)]
+    pub autoplay: bool,
 }
 
 fn default_volume() -> f32 {
@@ -47,6 +57,7 @@ impl Default for Library {
             tracks: Vec::new(),
             playlists: Vec::new(),
             volume: default_volume(),
+            autoplay: false,
         }
     }
 }
