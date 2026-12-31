@@ -14,10 +14,58 @@ interface, dark theme.
   (off, all, one).
 - Queue with "Play next" and "Add to queue".
 - Create, rename, delete and edit playlists.
+- Import playlists from Spotify export files (see below).
+- Autoplay: keep playing after the queue ends (see below).
 - Volume control and keyboard media keys (play/pause, next, previous, stop).
 - Now playing bar with album art, title, artist and album.
-- Reads basic tags: title, artist, album, track number, year, duration and
-  cover art.
+- Reads basic tags: title, artist, album, genre, track number, year, duration
+  and cover art.
+
+## Import from Spotify
+
+LiteTune can read a Spotify library export file and turn it into playlists.
+It does **not** log in to Spotify, does **not** use API keys, does **not**
+make network calls and does **not** stream music. The file you pick is the
+only source.
+
+How to use it:
+
+1. Get a file from one of these sources:
+   - **Exportify**: export a Spotify playlist as CSV. The file name becomes
+     the playlist name.
+   - **Spotify data request**: download your data from Spotify and use
+     `Playlist1.json` (one playlist per entry inside the file) or a
+     `StreamingHistory_music_*.json` file.
+2. Open the **Playlists** tab and click **Import from Spotify**.
+3. Pick the CSV or JSON file.
+
+LiteTune reads track name, artist and album from the file. It matches each
+row to a local track by fuzzy title and artist (ignores case, punctuation and
+tags like "(feat. ...)" or "- Remastered"). Matches go into a new playlist
+named after the Spotify playlist (or after the file name).
+
+Rows that do not match any local track go into the **Missing from Spotify
+import** list. Click that button on the Playlists screen to view the list,
+copy it, or clear it.
+
+## Autoplay
+
+Turn on **Autoplay** next to Shuffle and Repeat in the bottom bar. The setting
+is saved with your other preferences.
+
+When the queue ends, LiteTune adds more tracks that fit the last played track:
+
+1. Same artist.
+2. Same album.
+3. Same genre.
+4. The rest of the library, shuffled.
+
+The last played track and the last 20 played tracks are skipped while other
+tracks exist. Autoplay only compares tags (artist, album, genre). It does not
+analyse audio, does not write tags and does not use the network.
+
+Note: with Repeat set to All, the queue never ends, so Autoplay waits until
+you turn Repeat off.
 
 ## Screenshots
 
