@@ -1,9 +1,10 @@
 //! Audio playback thread. Owns the output device and a single rodio player.
 //! The UI talks to it with commands and reads a shared status snapshot.
 
+use crate::stream::ReadSeek;
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,12 @@ pub enum Cmd {
     Load {
         id: String,
         path: PathBuf,
+        duration_ms: u64,
+    },
+    /// Direct online stream (HTTP Range reader), decoded the same way as a file.
+    LoadStream {
+        id: String,
+        reader: Box<dyn ReadSeek>,
         duration_ms: u64,
     },
     TogglePause,
@@ -34,6 +41,8 @@ pub enum Event {
     /// The current track reached its end by itself.
     Ended(String),
     Error(String),
+    /// A direct online stream could not be decoded; try the yt-dlp fallback.
+    StreamFailed(String),
 }
 
 pub struct Audio {
@@ -75,6 +84,14 @@ impl Audio {
         self.send(Cmd::Load {
             id,
             path,
+            duration_ms,
+        });
+    }
+
+    pub fn load_stream(&self, id: String, reader: Box<dyn ReadSeek>, duration_ms: u64) {
+        self.send(Cmd::LoadStream {
+            id,
+            reader,
             duration_ms,
         });
     }
@@ -188,28 +205,34 @@ fn handle(cmd: Cmd, player: &Player, state: &mut State, ev_tx: &Sender<Event>) {
                     return;
                 }
             };
-            let decoder = match Decoder::new(BufReader::new(file)) {
-                Ok(d) => d,
-                Err(err) => {
-                    let _ = ev_tx.send(Event::Error(format!(
-                        "Cannot play {}: {err}",
-                        path.display()
-                    )));
-                    return;
-                }
-            };
-            let total = decoder
-                .total_duration()
-                .map(|d| d.as_millis() as u64)
-                .filter(|ms| *ms > 0)
-                .unwrap_or(duration_ms);
-
-            player.set_volume(state.volume);
-            player.append(decoder);
-            player.play();
-            state.loaded_id = Some(id);
-            state.ended_sent = false;
-            state.duration_ms = total;
+            start_decoder(
+                BufReader::new(file),
+                id,
+                duration_ms,
+                Some(path.display().to_string()),
+                player,
+                state,
+                ev_tx,
+            );
+        }
+        Cmd::LoadStream {
+            id,
+            reader,
+            duration_ms,
+        } => {
+            player.stop();
+            state.loaded_id = None;
+            state.ended_sent = true;
+            state.duration_ms = 0;
+            start_decoder(
+                SharedReader(Mutex::new(reader)),
+                id,
+                duration_ms,
+                None,
+                player,
+                state,
+                ev_tx,
+            );
         }
         Cmd::TogglePause => {
             if state.loaded_id.is_some() {
@@ -236,4 +259,64 @@ fn handle(cmd: Cmd, player: &Player, state: &mut State, ev_tx: &Sender<Event>) {
             player.set_volume(state.volume);
         }
     }
+}
+
+/// Wraps the stream reader in a mutex so rodio's `Sync` bound is met.
+struct SharedReader(Mutex<Box<dyn ReadSeek>>);
+
+impl Read for SharedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "audio stream lock failed"))?
+            .read(buf)
+    }
+}
+
+impl Seek for SharedReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "audio stream lock failed"))?
+            .seek(from)
+    }
+}
+
+/// Decode a source and start playing it. With `label`: a local file; without
+/// `label`: a direct online stream (a decode error triggers the yt-dlp fallback).
+fn start_decoder<R: Read + Seek + Send + Sync + 'static>(
+    reader: R,
+    id: String,
+    duration_ms: u64,
+    label: Option<String>,
+    player: &Player,
+    state: &mut State,
+    ev_tx: &Sender<Event>,
+) {
+    let decoder = match Decoder::new(reader) {
+        Ok(d) => d,
+        Err(err) => {
+            if label.is_some() {
+                let _ = ev_tx.send(Event::Error(format!(
+                    "Cannot play {}: {err}",
+                    label.unwrap_or_default()
+                )));
+            } else {
+                let _ = ev_tx.send(Event::StreamFailed(id));
+            }
+            return;
+        }
+    };
+    let total = decoder
+        .total_duration()
+        .map(|d| d.as_millis() as u64)
+        .filter(|ms| *ms > 0)
+        .unwrap_or(duration_ms);
+
+    player.set_volume(state.volume);
+    player.append(decoder);
+    player.play();
+    state.loaded_id = Some(id);
+    state.ended_sent = false;
+    state.duration_ms = total;
 }
