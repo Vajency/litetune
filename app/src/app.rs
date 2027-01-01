@@ -144,8 +144,11 @@ pub struct LiteTuneApp {
     search_query: String,
     search_results: Vec<OnlineTrack>,
     searching: bool,
-    search_error: Option<String>,
-    search_rx: Option<Receiver<Result<Vec<OnlineTrack>, String>>>,
+    /// Last online search or play error: one plain line plus full details
+    /// (including the full yt-dlp stderr). Stays in the Search tab until clicked
+    /// away or until the next search/play starts.
+    online_error: Option<(String, String)>,
+    search_rx: Option<Receiver<Result<Vec<OnlineTrack>, (String, String)>>>,
     search_slot: ChildSlot,
     online_slot: ChildSlot,
     online_rx: Option<Receiver<OnlineResult>>,
@@ -216,7 +219,7 @@ impl LiteTuneApp {
             search_query: String::new(),
             search_results: Vec::new(),
             searching: false,
-            search_error: None,
+            online_error: None,
             search_rx: None,
             search_slot: ChildSlot::new(),
             online_slot: ChildSlot::new(),
@@ -303,6 +306,7 @@ impl LiteTuneApp {
             match self.audio.events().try_recv() {
                 Ok(Event::Ended(id)) => self.on_track_ended(&id),
                 Ok(Event::Error(msg)) => self.flash(msg),
+                Ok(Event::StreamFailed(id)) => self.fallback_after_stream_error(&id),
                 Err(_) => break,
             }
         }
