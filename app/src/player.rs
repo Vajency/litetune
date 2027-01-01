@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub enum Cmd {
     Load {
@@ -41,7 +41,7 @@ pub enum Event {
     /// The current track reached its end by itself.
     Ended(String),
     Error(String),
-    /// A direct online stream could not be decoded; try the yt-dlp fallback.
+    /// A direct online stream could not be decoded.
     StreamFailed(String),
 }
 
@@ -116,6 +116,7 @@ impl Audio {
 struct State {
     loaded_id: Option<String>,
     ended_sent: bool,
+    empty_since: Option<Instant>,
     duration_ms: u64,
     volume: f32,
 }
@@ -140,6 +141,7 @@ fn audio_thread(
     let mut state = State {
         loaded_id: None,
         ended_sent: true,
+        empty_since: None,
         duration_ms: 0,
         volume: volume.clamp(0.0, 1.0),
     };
@@ -158,9 +160,19 @@ fn audio_thread(
         }
 
         if let Some(id) = &state.loaded_id {
-            if !state.ended_sent && player.empty() {
-                state.ended_sent = true;
-                let _ = ev_tx.send(Event::Ended(id.clone()));
+            if !state.ended_sent {
+                if player.empty() {
+                    if state.empty_since.is_none() {
+                        state.empty_since = Some(Instant::now());
+                    }
+                    if state.empty_since.map(|t| t.elapsed() >= Duration::from_millis(500)).unwrap_or(false) {
+                        state.ended_sent = true;
+                        state.empty_since = None;
+                        let _ = ev_tx.send(Event::Ended(id.clone()));
+                    }
+                } else {
+                    state.empty_since = None;
+                }
             }
         }
 
@@ -193,6 +205,7 @@ fn handle(cmd: Cmd, player: &Player, state: &mut State, ev_tx: &Sender<Event>) {
             player.stop();
             state.loaded_id = None;
             state.ended_sent = true;
+            state.empty_since = None;
             state.duration_ms = 0;
 
             let file = match File::open(&path) {
@@ -223,6 +236,7 @@ fn handle(cmd: Cmd, player: &Player, state: &mut State, ev_tx: &Sender<Event>) {
             player.stop();
             state.loaded_id = None;
             state.ended_sent = true;
+            state.empty_since = None;
             state.duration_ms = 0;
             start_decoder(
                 SharedReader(Mutex::new(reader)),
@@ -247,6 +261,7 @@ fn handle(cmd: Cmd, player: &Player, state: &mut State, ev_tx: &Sender<Event>) {
             player.stop();
             state.loaded_id = None;
             state.ended_sent = true;
+            state.empty_since = None;
             state.duration_ms = 0;
         }
         Cmd::Seek(ms) => {
@@ -283,7 +298,7 @@ impl Seek for SharedReader {
 }
 
 /// Decode a source and start playing it. With `label`: a local file; without
-/// `label`: a direct online stream (a decode error triggers the yt-dlp fallback).
+/// `label`: a direct online stream.
 fn start_decoder<R: Read + Seek + Send + Sync + 'static>(
     reader: R,
     id: String,

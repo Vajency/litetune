@@ -33,6 +33,10 @@ pub struct HttpStream {
     /// Open response body, positioned at `base + data.len()`.
     stream: Option<minreq::ResponseLazy>,
     total: Option<u64>,
+    /// True once the end of the file has really been reached.
+    finished: bool,
+    /// True when the current chunk delivered at least one byte.
+    got_data: bool,
 }
 
 impl HttpStream {
@@ -53,6 +57,8 @@ impl HttpStream {
             data: Vec::new(),
             stream: None,
             total: total.filter(|n| *n > 0),
+            finished: false,
+            got_data: false,
         };
         stream.open_range(0)?;
         let mut probe = [0u8; 1];
@@ -70,6 +76,8 @@ impl HttpStream {
     fn open_range(&mut self, start: u64) -> Result<(), String> {
         if let Some(total) = self.total {
             if start >= total {
+                self.finished = true;
+                self.stream = None;
                 return Ok(());
             }
         }
@@ -88,6 +96,11 @@ impl HttpStream {
         let mut resp = req.send_lazy()
             .map_err(|e| format!("Could not reach the YouTube audio server: {e}"))?;
         let status = resp.status_code;
+        if status == 416 {
+            self.finished = true;
+            self.stream = None;
+            return Ok(());
+        }
         if status != 200 && status != 206 {
             return Err(format!("The YouTube audio server answered HTTP {status}."));
         }
@@ -99,6 +112,19 @@ impl HttpStream {
         {
             self.total = Some(total);
         }
+        // A 200 answer carries the whole (or remaining) body: its
+        // content-length is a real file size, so remember it.
+        if status == 200 {
+            if let Some(cl) = resp
+                .headers
+                .get("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                if self.total.is_none() {
+                    self.total = Some(start.saturating_add(cl));
+                }
+            }
+        }
         if status == 200 && start > 0 {
             // Server ignored Range and sent the whole file from the start.
             let mut left = start;
@@ -109,14 +135,24 @@ impl HttpStream {
                     .read(&mut sink[..want])
                     .map_err(|e| format!("Could not skip in the audio stream: {e}"))?;
                 if n == 0 {
-                    return Err("The audio stream ended early.".to_string());
+                    self.finished = true;
+                    self.stream = None;
+                    return Ok(());
                 }
                 left -= n as u64;
+            }
+        }
+        if let Some(total) = self.total {
+            if start >= total {
+                self.finished = true;
+                self.stream = None;
+                return Ok(());
             }
         }
         self.base = start;
         self.data.clear();
         self.stream = Some(resp);
+        self.got_data = false;
         Ok(())
     }
 
@@ -129,10 +165,6 @@ impl HttpStream {
             }
         }
     }
-
-    fn has_more(&self) -> bool {
-        self.total.map(|t| self.pos < t).unwrap_or(false)
-    }
 }
 
 impl Read for HttpStream {
@@ -141,8 +173,12 @@ impl Read for HttpStream {
             return Ok(0);
         }
         loop {
+            if self.finished {
+                return Ok(0);
+            }
             if let Some(total) = self.total {
                 if self.pos >= total {
+                    self.finished = true;
                     return Ok(0);
                 }
             }
@@ -150,6 +186,10 @@ impl Read for HttpStream {
             if self.pos < self.base || self.pos > end {
                 self.open_range(self.pos)
                     .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
+                if self.finished {
+                    return Ok(0);
+                }
+                continue;
             }
             let offset = (self.pos - self.base) as usize;
             if offset < self.data.len() {
@@ -161,31 +201,53 @@ impl Read for HttpStream {
             }
             // Need more bytes from the open response.
             let Some(stream) = self.stream.as_mut() else {
-                if self.has_more() {
-                    self.open_range(self.pos)
-                        .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
-                    continue;
+                if self.finished {
+                    return Ok(0);
                 }
-                return Ok(0);
+                self.open_range(self.pos)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
+                if self.finished {
+                    return Ok(0);
+                }
+                continue;
             };
             let mut tmp = [0u8; 16 * 1024];
             let want = buf.len().min(tmp.len());
             match stream.read(&mut tmp[..want]) {
                 Ok(0) => {
-                    // This bounded chunk is done. Ask for the next one if the
-                    // track is not finished.
+                    // This bounded chunk is done.
                     self.stream = None;
-                    if self.has_more() {
-                        self.open_range(self.pos)
-                            .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
-                        continue;
+                    if !self.got_data && self.total.is_none() {
+                        // A chunk that delivered nothing means the file is done.
+                        self.finished = true;
+                        return Ok(0);
                     }
-                    return Ok(0);
+                    self.got_data = false;
+                    if let Some(total) = self.total {
+                        if self.pos >= total {
+                            self.finished = true;
+                            return Ok(0);
+                        }
+                    }
+                    // Ask for the next chunk if the track is not finished.
+                    match self.open_range(self.pos) {
+                        Ok(()) => {
+                            if self.finished {
+                                return Ok(0);
+                            }
+                            continue;
+                        }
+                        Err(msg) => {
+                            self.finished = true;
+                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                        }
+                    }
                 }
                 Ok(n) => {
                     self.data.extend_from_slice(&tmp[..n]);
                     buf[..n].copy_from_slice(&tmp[..n]);
                     self.pos += n as u64;
+                    self.got_data = true;
                     self.trim_memory();
                     return Ok(n);
                 }
@@ -223,6 +285,12 @@ impl Seek for HttpStream {
             ));
         }
         self.pos = target as u64;
+        // Drop buffered data that no longer matches the new position.
+        if self.pos < self.base || self.pos > self.base + self.data.len() as u64 {
+            self.data.clear();
+            self.stream = None;
+            self.got_data = false;
+        }
         Ok(self.pos)
     }
 }
