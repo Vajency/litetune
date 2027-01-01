@@ -4,6 +4,7 @@
 mod app;
 mod online;
 mod player;
+mod stream;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
