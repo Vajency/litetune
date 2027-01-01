@@ -44,9 +44,9 @@ pub struct Library {
     /// Autoplay: keep playing after the queue ends.
     #[serde(default)]
     pub autoplay: bool,
-    /// Path to yt-dlp.exe set by the user. Empty means auto-find.
+    /// Read YouTube cookies from installed browsers for online playback.
     #[serde(default)]
-    pub yt_dlp_path: String,
+    pub youtube_use_browser_cookies: bool,
 }
 
 fn default_volume() -> f32 {
@@ -61,7 +61,7 @@ impl Default for Library {
             playlists: Vec::new(),
             volume: default_volume(),
             autoplay: false,
-            yt_dlp_path: String::new(),
+            youtube_use_browser_cookies: false,
         }
     }
 }

@@ -1,9 +1,8 @@
 //! Online search view: find songs on YouTube Music, play them directly and
-//! queue them. yt-dlp is optional and only used as a fallback.
+//! queue them.
 use super::*;
 use super::widgets::truncate;
 use crate::online::music_search;
-use crate::online::search as run_search;
 
 impl LiteTuneApp {
     pub(super) fn start_search(&mut self) {
@@ -12,43 +11,16 @@ impl LiteTuneApp {
             self.flash("Type a song or artist to search for.");
             return;
         }
-        self.search_slot.kill();
         self.searching = true;
         self.online_error = None;
         self.search_results.clear();
-        let slot = self.search_slot.clone();
-        let yt = self.yt_dlp.clone();
         let (tx, rx) = mpsc::channel();
         self.search_rx = Some(rx);
+        let cookies = self.browser_cookies.clone();
         thread::spawn(move || {
-            let result = match music_search(&query) {
+            let result = match music_search(&query, cookies.as_deref()) {
                 Ok(list) => Ok(list),
-                Err(direct_err) => {
-                    let detail = format!("YouTube Music search: {direct_err}");
-                    match yt {
-                        Some(yt) => match run_search(&yt, &query, &slot) {
-                            Ok(list) => Ok(list),
-                            Err(fail) => {
-                                if fail.summary == "Cancelled." {
-                                    return;
-                                }
-                                let ytdlp_text = if fail.detail.trim().is_empty() {
-                                    fail.summary.trim().to_string()
-                                } else {
-                                    fail.detail.trim().to_string()
-                                };
-                                Err((
-                                    "Could not search YouTube Music.".to_string(),
-                                    format!("{detail}\n\nFull yt-dlp error text:\n{ytdlp_text}"),
-                                ))
-                            }
-                        },
-                        None => Err((
-                            "Could not search YouTube Music.".to_string(),
-                            detail,
-                        )),
-                    }
-                }
+                Err(err) => Err(("Could not search YouTube Music.".to_string(), err)),
             };
             let _ = tx.send(result);
         });
@@ -86,95 +58,6 @@ impl LiteTuneApp {
     }
 
     pub(super) fn search_view(&mut self, ui: &mut egui::Ui) {
-        // yt-dlp status and settings. yt-dlp is optional now.
-        ui.horizontal(|ui| {
-            match &self.yt_dlp {
-                Some(p) => {
-                    ui.label(
-                        RichText::new(format!("yt-dlp fallback: {}", p.display()))
-                            .color(MUTED)
-                            .size(12.0),
-                    );
-                }
-                None => {
-                    ui.label(
-                        RichText::new("yt-dlp fallback: not found (optional)")
-                            .color(MUTED)
-                            .size(12.0),
-                    );
-                }
-            }
-            if ui.button("yt-dlp settings").clicked() {
-                self.show_ytdlp_settings = !self.show_ytdlp_settings;
-            }
-        });
-        if self.show_ytdlp_settings {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Optional. Direct streaming does not need yt-dlp. LiteTune uses yt-dlp only when YouTube's direct response fails, and as a search fallback.",
-                )
-                .color(MUTED)
-                .size(12.0),
-            );
-            ui.label(
-                RichText::new(
-                    "Path to yt-dlp.exe. Leave it empty to look next to litetune.exe and on PATH.",
-                )
-                .color(MUTED)
-                .size(12.0),
-            );
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.ytdlp_path_edit)
-                        .desired_width(360.0)
-                        .hint_text("C:\\Tools\\yt-dlp.exe"),
-                );
-                if ui.button("Browse").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .set_title("Choose yt-dlp.exe")
-                        .pick_file()
-                    {
-                        self.ytdlp_path_edit = p.display().to_string();
-                    }
-                }
-                if ui.button("Save").clicked() {
-                    self.lib.yt_dlp_path = self.ytdlp_path_edit.trim().to_string();
-                    self.save();
-                    self.refresh_ytdlp();
-                    if self.yt_dlp.is_none() {
-                        self.flash("yt-dlp was not found at that path.");
-                    } else {
-                        self.flash("yt-dlp path saved.");
-                    }
-                }
-            });
-            if self.yt_dlp.is_none() {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("To use yt-dlp as a fallback, download yt-dlp.exe from:")
-                        .color(MUTED)
-                        .size(12.0),
-                );
-                ui.label(RichText::new(YT_DLP_URL).color(ACCENT).size(12.0));
-                ui.label(
-                    RichText::new(
-                        "Put it next to litetune.exe or set the path above, then click \"Check again\".",
-                    )
-                    .color(MUTED)
-                    .size(12.0),
-                );
-                if ui.button("Check again").clicked() {
-                    self.refresh_ytdlp();
-                    if self.yt_dlp.is_none() {
-                        self.flash("yt-dlp was still not found.");
-                    }
-                }
-            }
-            ui.add_space(4.0);
-            ui.separator();
-        }
-
         // Search box.
         let mut go = false;
         ui.add_space(4.0);
@@ -193,10 +76,47 @@ impl LiteTuneApp {
                 ui.spinner();
                 ui.label(RichText::new("Searching...").color(MUTED).size(12.0));
             }
+            if self.online_pending.is_some() {
+                ui.spinner();
+                ui.label(RichText::new("Starting...").color(MUTED).size(12.0));
+            }
         });
         if go {
             self.start_search();
         }
+
+        // Optional: read YouTube cookies from installed browsers.
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut use_cookies = self.lib.youtube_use_browser_cookies;
+            if ui
+                .checkbox(&mut use_cookies, "use my browser's YouTube cookies")
+                .changed()
+            {
+                self.lib.youtube_use_browser_cookies = use_cookies;
+                if use_cookies {
+                    match crate::cookies::read_youtube_cookies() {
+                        Ok(c) => {
+                            self.browser_cookies = Some(c);
+                            self.flash("YouTube cookies loaded.");
+                        }
+                        Err(err) => {
+                            self.browser_cookies = None;
+                            self.lib.youtube_use_browser_cookies = false;
+                            self.set_online_error("Could not read browser cookies.", err);
+                        }
+                    }
+                } else {
+                    self.browser_cookies = None;
+                }
+                self.save();
+            }
+            ui.label(
+                RichText::new("only reads youtube.com cookies from Chrome, Edge, Firefox or Brave")
+                    .color(MUTED)
+                    .size(11.0),
+            );
+        });
 
         // Last error: stays until the user clicks it away or starts a new search.
         if let Some((title, detail)) = self.online_error.clone() {

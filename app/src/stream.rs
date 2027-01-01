@@ -23,6 +23,7 @@ const TRIM_AT: usize = 8 * 1024 * 1024;
 pub struct HttpStream {
     url: String,
     user_agent: String,
+    cookies: Option<String>,
     /// Current logical read position in the audio file.
     pos: u64,
     /// File offset of the first byte in `data`.
@@ -37,10 +38,16 @@ pub struct HttpStream {
 impl HttpStream {
     /// Open a stream and read one byte, so connection or HTTP errors show up
     /// before the track starts. `total` is the file size when known.
-    pub fn open(url: &str, user_agent: &str, total: Option<u64>) -> Result<Self, String> {
+    pub fn open(
+        url: &str,
+        user_agent: &str,
+        total: Option<u64>,
+        cookies: Option<&str>,
+    ) -> Result<Self, String> {
         let mut stream = Self {
             url: url.to_string(),
             user_agent: user_agent.to_string(),
+            cookies: cookies.map(|c| c.to_string()).filter(|c| !c.trim().is_empty()),
             pos: 0,
             base: 0,
             data: Vec::new(),
@@ -70,12 +77,15 @@ impl HttpStream {
             Some(total) => start.saturating_add(CHUNK - 1).min(total - 1),
             None => start.saturating_add(CHUNK - 1),
         };
-        let mut resp = minreq::get(&self.url)
+        let mut req = minreq::get(&self.url)
             .with_header("User-Agent", &self.user_agent)
             .with_header("Range", format!("bytes={start}-{end}"))
             .with_header("Accept-Encoding", "identity")
-            .with_timeout(20)
-            .send_lazy()
+            .with_timeout(20);
+        if let Some(cookies) = &self.cookies {
+            req = req.with_header("Cookie", cookies);
+        }
+        let mut resp = req.send_lazy()
             .map_err(|e| format!("Could not reach the YouTube audio server: {e}"))?;
         let status = resp.status_code;
         if status != 200 && status != 206 {

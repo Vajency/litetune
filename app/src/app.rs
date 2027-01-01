@@ -1,4 +1,4 @@
-use crate::online::{ChildSlot, OnlineResult, YT_DLP_URL};
+use crate::online::OnlineResult;
 use crate::player::{Audio, Event};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
@@ -9,12 +9,11 @@ use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use litetune_core::{
-    find_yt_dlp, format_time, load_library, matches_query, pick_autoplay, read_cover, save_library,
+    format_time, load_library, matches_query, pick_autoplay, read_cover, save_library,
     scan_folders, AlbumGroup, ArtistGroup, ImportRow, Library, OnlineTrack, Queue, Repeat, Track,
     BATCH as AUTOPLAY_BATCH, RECENT_LIMIT,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -136,21 +135,17 @@ pub struct LiteTuneApp {
     recent_played: Vec<String>,
     autoplay_seed: u64,
 
-    // Online search and playback (yt-dlp).
+    // Online search and direct playback.
+    browser_cookies: Option<String>,
     online: HashMap<String, OnlineTrack>,
-    yt_dlp: Option<PathBuf>,
-    ytdlp_path_edit: String,
-    show_ytdlp_settings: bool,
     search_query: String,
     search_results: Vec<OnlineTrack>,
     searching: bool,
-    /// Last online search or play error: one plain line plus full details
-    /// (including the full yt-dlp stderr). Stays in the Search tab until clicked
-    /// away or until the next search/play starts.
+    /// Last online search or play error: one plain line plus full details.
+    /// Stays in the Search tab until clicked away or until the next search/play
+    /// starts.
     online_error: Option<(String, String)>,
     search_rx: Option<Receiver<Result<Vec<OnlineTrack>, (String, String)>>>,
-    search_slot: ChildSlot,
-    online_slot: ChildSlot,
     online_rx: Option<Receiver<OnlineResult>>,
     online_pending: Option<String>,
 
@@ -182,7 +177,12 @@ impl LiteTuneApp {
         };
         let audio = Audio::new(volume);
         let (hotkeys, hotkey_ids) = setup_hotkeys();
-        let mut app = Self {
+        let browser_cookies = if lib.youtube_use_browser_cookies {
+            crate::cookies::read_youtube_cookies().ok()
+        } else {
+            None
+        };
+        let app = Self {
             lib,
             queue: Queue::new(),
             audio,
@@ -212,24 +212,18 @@ impl LiteTuneApp {
             show_missing: false,
             recent_played: Vec::new(),
             autoplay_seed: 0x9E37_79B9_7F4A_7C15,
+            browser_cookies: browser_cookies,
             online: HashMap::new(),
-            yt_dlp: None,
-            ytdlp_path_edit: String::new(),
-            show_ytdlp_settings: false,
             search_query: String::new(),
             search_results: Vec::new(),
             searching: false,
             online_error: None,
             search_rx: None,
-            search_slot: ChildSlot::new(),
-            online_slot: ChildSlot::new(),
             online_rx: None,
             online_pending: None,
             _hotkeys: hotkeys,
             hotkey_ids,
         };
-        app.ytdlp_path_edit = app.lib.yt_dlp_path.clone();
-        app.refresh_ytdlp();
         app
     }
 
@@ -449,13 +443,5 @@ impl eframe::App for LiteTuneApp {
         } else {
             Duration::from_millis(500)
         });
-    }
-}
-
-impl Drop for LiteTuneApp {
-    fn drop(&mut self) {
-        // Kill any running yt-dlp process when the app closes.
-        self.online_slot.kill();
-        self.search_slot.kill();
     }
 }

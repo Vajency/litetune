@@ -1,39 +1,24 @@
-//! Online helpers: direct YouTube Music calls over HTTP, plus yt-dlp as the
-//! fallback downloader and search fallback.
+//! Direct YouTube Music calls over HTTP: song search and audio streaming.
+//! No external programs, no downloads to disk.
 use crate::stream::HttpStream;
 use litetune_core::{
-    cache_dir, cached_audio, parse_music_search_json, parse_player_json, parse_search_json,
-    prune_cache,
-    search_body, OnlineTrack, MAX_CACHE_BYTES, PLAYER_CLIENTS, WEB_REMIX_UA,
-    YT_MUSIC_SEARCH_API, YT_PLAYER_API,
+    generate_cpn, parse_music_search_json, parse_player_json, search_body, OnlineTrack,
+    PlayerClient, API_FORMAT_VERSION, PLAYER_CLIENTS, WEB_REMIX_UA, YT_MUSIC_SEARCH_API,
 };
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases";
-
-/// Shared handle so the UI can kill a running yt-dlp process.
-#[derive(Clone, Default)]
-pub struct ChildSlot(Arc<Mutex<Option<Child>>>);
-
-impl ChildSlot {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn kill(&self) {
-        if let Ok(mut guard) = self.0.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-}
+/// Timeout for one YouTube call. Clients are asked in parallel, so one slow
+/// client never holds playback back.
+const CALL_TIMEOUT_SECS: u64 = 3;
+/// A round of all clients must answer within this time.
+const ROUND_WAIT: Duration = Duration::from_millis(4200);
+/// Try a second round with fresh visitor ids when YouTube answers with a
+/// sign-in check. From some home IPs a retry with a new visitor id passes.
+const ROUNDS: usize = 2;
 
 /// Result of the background work for one online track.
 pub enum OnlineResult {
@@ -43,10 +28,8 @@ pub enum OnlineResult {
         stream: HttpStream,
         duration_ms: u64,
     },
-    /// yt-dlp downloaded the audio to the cache folder.
-    Ready { id: String, path: PathBuf },
-    /// Both paths failed. `title` is one plain line; `detail` holds the full
-    /// reasons, including the full yt-dlp stderr text.
+    /// Every client failed. `title` is one plain line; `detail` holds the
+    /// reason from each client.
     Failed {
         id: String,
         title: String,
@@ -54,11 +37,10 @@ pub enum OnlineResult {
     },
 }
 
-/// A failed yt-dlp run: a short line plus the full stderr text.
-#[derive(Clone, Debug, Default)]
-pub struct CmdFail {
-    pub summary: String,
-    pub detail: String,
+/// Result of the direct InnerTube player call.
+pub struct DirectStream {
+    pub stream: HttpStream,
+    pub duration_ms: u64,
 }
 
 /// Shorten a message so one line fits in the app bar.
@@ -73,31 +55,12 @@ pub fn short(msg: &str) -> String {
     }
 }
 
-fn last_line(text: &str) -> String {
-    text.lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim()
-        .to_string()
-}
-
-fn cap_text(text: &str, max_chars: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars).collect();
-    out.push_str("\n...");
-    out
-}
-
 fn post_json(
     url: &str,
     user_agent: &str,
     headers: &[(&str, &str)],
     body: &str,
-    timeout: Duration,
+    timeout_secs: u64,
 ) -> Result<String, String> {
     // minreq keeps header name case. YouTube answers HTTP 403 to lowercase
     // header names (for example on googlevideo), so that matters here.
@@ -106,7 +69,7 @@ fn post_json(
         .with_header("User-Agent", user_agent)
         .with_header("Accept", "application/json")
         .with_body(body.as_bytes().to_vec())
-        .with_timeout(timeout.as_secs().max(1));
+        .with_timeout(timeout_secs.max(1));
     for (name, value) in headers {
         req = req.with_header(*name, *value);
     }
@@ -122,249 +85,230 @@ fn post_json(
 }
 
 /// Search YouTube Music for songs with the WEB_REMIX client. Songs only.
-pub fn music_search(query: &str) -> Result<Vec<OnlineTrack>, String> {
+pub fn music_search(query: &str, cookies: Option<&str>) -> Result<Vec<OnlineTrack>, String> {
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("X-Goog-Api-Format-Version", API_FORMAT_VERSION),
+        ("Origin", "https://music.youtube.com"),
+        ("Referer", "https://music.youtube.com/"),
+    ];
+    // Keep the cookie value alive for the request.
+    let cookie_header;
+    if let Some(c) = cookies.filter(|c| !c.trim().is_empty()) {
+        cookie_header = c.to_string();
+        headers.push(("Cookie", &cookie_header));
+    }
     let text = post_json(
         YT_MUSIC_SEARCH_API,
         WEB_REMIX_UA,
-        &[],
+        &headers,
         &search_body(query),
-        Duration::from_secs(12),
+        12,
     )?;
     parse_music_search_json(&text)
 }
 
-/// Result of the direct InnerTube player call.
-pub struct DirectStream {
-    pub stream: HttpStream,
-    pub duration_ms: u64,
+/// One visitor id per client, kept for the session so the next track does not
+/// need the extra visitor id call again.
+fn visitor_cache() -> &'static Mutex<HashMap<&'static str, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Ask YouTube for a direct audio URL and open it. Tries each player client in
-/// `PLAYER_CLIENTS` until one returns a plain audio URL that answers with data.
-/// Returns the combined reasons when every client fails.
-pub fn open_direct_stream(video_id: &str) -> Result<DirectStream, String> {
-    let mut reasons: Vec<String> = Vec::new();
-    for client in PLAYER_CLIENTS {
-        let body = client.player_body(video_id, None);
-        let headers = [
-            ("X-YouTube-Client-Name", client.number),
-            ("X-YouTube-Client-Version", client.client_version),
-        ];
-        let text = match post_json(
-            YT_PLAYER_API,
-            client.user_agent,
-            &headers,
-            &body,
-            Duration::from_secs(12),
-        ) {
-            Ok(text) => text,
-            Err(err) => {
-                reasons.push(format!("{client_name}: {err}", client_name = client.key));
-                continue;
+fn fetch_visitor(
+    client: &PlayerClient,
+    cookies: Option<&str>,
+) -> Result<String, String> {
+    let mut headers: Vec<(&str, &str)> = vec![("X-Goog-Api-Format-Version", API_FORMAT_VERSION)];
+    let cookie_header;
+    if let Some(c) = cookies.filter(|c| !c.trim().is_empty()) {
+        cookie_header = c.to_string();
+        headers.push(("Cookie", &cookie_header));
+    }
+    let text = post_json(
+        client.visitor_url(),
+        client.user_agent,
+        &headers,
+        &client.visitor_body(),
+        CALL_TIMEOUT_SECS,
+    )?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "YouTube sent a visitor id answer that is not JSON.".to_string())?;
+    value
+        .get("responseContext")
+        .and_then(|r| r.get("visitorData"))
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "YouTube did not give a visitor id.".to_string())
+}
+
+fn visitor_for(
+    client: &PlayerClient,
+    fresh: bool,
+    cookies: Option<&str>,
+) -> Result<String, String> {
+    if !fresh {
+        if let Ok(map) = visitor_cache().lock() {
+            if let Some(v) = map.get(client.key) {
+                if !v.is_empty() {
+                    return Ok(v.clone());
+                }
             }
-        };
-        let audio = match parse_player_json(&text) {
-            Ok(audio) => audio,
-            Err(reason) => {
-                reasons.push(format!("{client_name}: {reason}", client_name = client.key));
-                continue;
-            }
-        };
-        let total = if audio.content_length > 0 {
-            Some(audio.content_length)
-        } else {
-            None
-        };
-        match HttpStream::open(&audio.url, client.user_agent, total) {
-            Ok(stream) => {
-                return Ok(DirectStream {
-                    stream,
-                    duration_ms: audio.duration_ms,
+        }
+    }
+    let v = fetch_visitor(client, cookies)?;
+    if let Ok(mut map) = visitor_cache().lock() {
+        map.insert(client.key, v.clone());
+    }
+    Ok(v)
+}
+
+/// Ask one client for a direct audio URL and open it. Returns as soon as the
+/// audio server sends the first byte.
+fn try_client(
+    client: &PlayerClient,
+    video_id: &str,
+    fresh_visitor: bool,
+    stop: &AtomicBool,
+    cookies: Option<&str>,
+) -> Result<DirectStream, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Err("skipped".to_string());
+    }
+    let visitor = visitor_for(client, fresh_visitor, cookies)?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("skipped".to_string());
+    }
+    let cpn = generate_cpn();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let url = client.player_url(video_id, now_ms);
+    let body = client.player_body(video_id, Some(&visitor), &cpn);
+    let cookie_header;
+    let mut headers: Vec<(&str, &str)> = vec![("X-Goog-Api-Format-Version", API_FORMAT_VERSION)];
+    if let Some(c) = cookies.filter(|c| !c.trim().is_empty()) {
+        cookie_header = c.to_string();
+        headers.push(("Cookie", &cookie_header));
+    }
+    if !client.googleapis {
+        headers.push(("X-Goog-Visitor-Id", &visitor));
+        headers.push(("X-YouTube-Client-Name", client.number));
+        headers.push(("X-YouTube-Client-Version", client.client_version));
+        headers.push(("Origin", "https://www.youtube.com"));
+        headers.push(("Referer", "https://www.youtube.com/"));
+    }
+    let text = post_json(
+        &url,
+        client.user_agent,
+        &headers,
+        &body,
+        CALL_TIMEOUT_SECS,
+    )?;
+    let audio = parse_player_json(&text)?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("skipped".to_string());
+    }
+    let total = if audio.content_length > 0 {
+        Some(audio.content_length)
+    } else {
+        None
+    };
+    let stream = HttpStream::open(&audio.url, client.user_agent, total, cookies)?;
+    Ok(DirectStream {
+        stream,
+        duration_ms: audio.duration_ms,
+    })
+}
+
+fn has_bot_check(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        let text = r.to_lowercase();
+        text.contains("not a bot") || text.contains("sign in")
+    })
+}
+
+/// Ask all player clients at the same time and keep the first one that
+/// returns audio. If every client gets a sign-in check, try one more round
+/// with fresh visitor ids. Returns the combined reasons when all fail.
+pub fn open_direct_stream(
+    video_id: &str,
+    cookies: Option<&str>,
+) -> Result<DirectStream, String> {
+    let mut last_reasons: Vec<String> = Vec::new();
+    let cookies_owned = cookies.map(|c| c.to_string());
+    for round in 0..ROUNDS {
+        let fresh_visitor = round > 0;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<(usize, Result<DirectStream, String>)>();
+        for (idx, client) in PLAYER_CLIENTS.iter().enumerate() {
+            let tx = tx.clone();
+            let stop = Arc::clone(&stop);
+            let client = *client;
+            let video_id = video_id.to_string();
+            let cookies = cookies_owned.clone();
+            let _ = thread::Builder::new()
+                .name(format!("yt-{}", client.key))
+                .spawn(move || {
+                    let result = try_client(
+                        &client,
+                        &video_id,
+                        fresh_visitor,
+                        &stop,
+                        cookies.as_deref(),
+                    );
+                    let _ = tx.send((idx, result));
                 });
+        }
+        drop(tx);
+
+        let deadline = Instant::now() + ROUND_WAIT;
+        let mut results: Vec<Option<Result<DirectStream, String>>> =
+            (0..PLAYER_CLIENTS.len()).map(|_| None).collect();
+        let mut received = 0usize;
+        let mut winner: Option<DirectStream> = None;
+        while received < PLAYER_CLIENTS.len() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
             }
-            Err(err) => {
-                reasons.push(format!("{client_name}: {err}", client_name = client.key));
+            match rx.recv_timeout(deadline - now) {
+                Ok((idx, result)) => {
+                    received += 1;
+                    match result {
+                        Ok(stream) => {
+                            stop.store(true, Ordering::Relaxed);
+                            winner = Some(stream);
+                            break;
+                        }
+                        Err(err) => results[idx] = Some(Err(err)),
+                    }
+                }
+                Err(_) => break,
             }
+        }
+        stop.store(true, Ordering::Relaxed);
+        if let Some(stream) = winner {
+            return Ok(stream);
+        }
+
+        let mut reasons = Vec::with_capacity(PLAYER_CLIENTS.len());
+        for (idx, client) in PLAYER_CLIENTS.iter().enumerate() {
+            let reason = match results[idx].take() {
+                Some(Err(err)) if err != "skipped" => err,
+                _ => "timed out".to_string(),
+            };
+            reasons.push(format!("{}: {reason}", client.key));
+        }
+        let bot_check = has_bot_check(&reasons);
+        last_reasons = reasons;
+        if !bot_check {
+            break;
         }
     }
     Err(format!(
         "Direct YouTube audio failed. {}",
-        reasons.join("; ")
+        last_reasons.join("; ")
     ))
-}
-
-/// Run a command and return its stdout. Kills it after `timeout` or when
-/// `slot.kill()` is called. The child process is stored in `slot` while it runs.
-/// On failure the full stderr text is kept in `CmdFail::detail`.
-pub fn run_command(mut cmd: Command, timeout: Duration, slot: &ChildSlot) -> Result<String, CmdFail> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console window flashes up.
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd.spawn().map_err(|e| CmdFail {
-        summary: short(&format!("Could not start yt-dlp: {e}")),
-        detail: String::new(),
-    })?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    if let Ok(mut g) = slot.0.lock() {
-        *g = Some(child);
-    }
-    let out_reader = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut o) = stdout {
-            let _ = o.read_to_string(&mut s);
-        }
-        s
-    });
-    let err_reader = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut e) = stderr {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    });
-
-    let started = Instant::now();
-    let mut timed_out = false;
-    let mut cancelled = false;
-    let mut spawn_error: Option<String> = None;
-    let status = loop {
-        {
-            let Ok(mut g) = slot.0.lock() else {
-                spawn_error = Some("yt-dlp state is locked.".to_string());
-                break None;
-            };
-            match g.as_mut() {
-                None => {
-                    cancelled = true;
-                    break None;
-                }
-                Some(c) => match c.try_wait() {
-                    Ok(Some(st)) => {
-                        *g = None;
-                        break Some(st);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        *g = None;
-                        spawn_error = Some(format!("yt-dlp failed: {e}"));
-                        break None;
-                    }
-                },
-            }
-        }
-        if started.elapsed() > timeout {
-            slot.kill();
-            timed_out = true;
-            break None;
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
-    // The child has exited or was killed, so both pipes close and these join.
-    let out = out_reader.join().unwrap_or_default();
-    let err = err_reader.join().unwrap_or_default();
-    let detail = cap_text(&err, 8000);
-    if cancelled {
-        return Err(CmdFail {
-            summary: "Cancelled.".to_string(),
-            detail: String::new(),
-        });
-    }
-    if let Some(message) = spawn_error {
-        return Err(CmdFail {
-            summary: short(&message),
-            detail,
-        });
-    }
-    if timed_out {
-        return Err(CmdFail {
-            summary: short(&format!("yt-dlp took too long and was stopped after {} s.", timeout.as_secs())),
-            detail,
-        });
-    }
-    if status.map(|s| s.success()).unwrap_or(false) {
-        Ok(out)
-    } else {
-        let last = last_line(&err);
-        Err(CmdFail {
-            summary: if last.is_empty() {
-                "yt-dlp failed.".to_string()
-            } else {
-                short(&format!("yt-dlp: {last}"))
-            },
-            detail: if detail.is_empty() {
-                last
-            } else {
-                detail
-            },
-        })
-    }
-}
-
-/// Search YouTube with yt-dlp. Used when the direct YouTube Music search fails.
-pub fn search(yt_dlp: &Path, query: &str, slot: &ChildSlot) -> Result<Vec<OnlineTrack>, CmdFail> {
-    let mut cmd = Command::new(yt_dlp);
-    cmd.arg("-J")
-        .arg("--flat-playlist")
-        .arg("--no-warnings")
-        .arg("--socket-timeout")
-        .arg("15")
-        .arg(format!("ytsearch20:{query}"));
-    let out = run_command(cmd, Duration::from_secs(25), slot)?;
-    parse_search_json(&out).map_err(|msg| CmdFail {
-        summary: msg,
-        detail: String::new(),
-    })
-}
-
-/// Download the best audio only for a video into the cache folder.
-/// This is the fallback when direct streaming fails.
-pub fn download(
-    yt_dlp: &Path,
-    video_id: &str,
-    url: &str,
-    slot: &ChildSlot,
-) -> Result<PathBuf, CmdFail> {
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| CmdFail {
-        summary: short(&format!("Cannot make the cache folder: {e}")),
-        detail: String::new(),
-    })?;
-    let mut cmd = Command::new(yt_dlp);
-    let out_tpl = dir.join(format!("{video_id}.%(ext)s"));
-    cmd.arg("-f")
-        .arg("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio")
-        // Clients that give direct audio without a JS runtime. Unknown client
-        // names are ignored by yt-dlp, so this is safe on older versions too.
-        .arg("--extractor-args")
-        .arg("youtube:player_client=visionos,android_vr,ios")
-        .arg("--no-playlist")
-        .arg("--no-progress")
-        .arg("--socket-timeout")
-        .arg("15")
-        .arg("-o")
-        .arg(&out_tpl)
-        .arg(url);
-    run_command(cmd, Duration::from_secs(120), slot)?;
-    let Some(path) = cached_audio(&dir, video_id) else {
-        return Err(CmdFail {
-            summary: "yt-dlp finished but no audio file was found.".to_string(),
-            detail: String::new(),
-        });
-    };
-    prune_cache(&dir, MAX_CACHE_BYTES);
-    if path.is_file() {
-        Ok(path)
-    } else {
-        Err(CmdFail {
-            summary: "The audio file was removed from the cache.".to_string(),
-            detail: String::new(),
-        })
-    }
 }

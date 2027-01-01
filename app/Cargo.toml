@@ -1,6 +1,6 @@
 [package]
 name = "litetune"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight local music player for Windows"
@@ -20,3 +20,4 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 minreq = { version = "2.14", default-features = false, features = ["https-native"] }
+cookie-extract = "0.1"

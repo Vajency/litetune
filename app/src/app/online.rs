@@ -1,21 +1,11 @@
-//! Online playback: direct YouTube stream first, then yt-dlp as fallback.
+//! Online playback: direct YouTube stream only, no downloads.
 use super::*;
-use crate::online::{download, open_direct_stream, short, ChildSlot};
-use std::path::Path;
+use crate::online::{open_direct_stream, short};
 
 impl LiteTuneApp {
-    /// Look for yt-dlp again: setting, then next to the exe, then on PATH.
-    pub(super) fn refresh_ytdlp(&mut self) {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let path_env = std::env::var_os("PATH");
-        self.yt_dlp = find_yt_dlp(&self.lib.yt_dlp_path, exe_dir.as_deref(), path_env.as_deref());
-    }
-
-    /// Stop any running download and forget the pending online track.
+    /// Forget the pending online track. The worker thread finishes on its own
+    /// and its result is ignored.
     pub(super) fn cancel_online(&mut self) {
-        self.online_slot.kill();
         self.online_pending = None;
         self.online_rx = None;
     }
@@ -35,65 +25,30 @@ impl LiteTuneApp {
             self.set_online_error("That online track is no longer known. Search again.", "");
             return;
         };
-        let dir = litetune_core::cache_dir();
-        if let Some(path) = litetune_core::cached_audio(&dir, &track.video_id) {
-            self.audio.load(id.to_string(), path, track.duration_ms);
-            return;
-        }
         self.audio.stop();
         self.online_pending = Some(id.to_string());
-        self.flash("Connecting to YouTube...");
-        let slot = self.online_slot.clone();
+        self.flash("Starting...");
         let (tx, rx) = mpsc::channel();
         self.online_rx = Some(rx);
         let id_owned = id.to_string();
         let video_id = track.video_id.clone();
-        let url = track.url.clone();
-        let yt = self.yt_dlp.clone();
+        let cookies = self.browser_cookies.clone();
         thread::spawn(move || {
-            let result = play_online(&id_owned, &video_id, &url, yt.as_deref(), &slot);
+            let result = play_online(&id_owned, &video_id, cookies);
             let _ = tx.send(result);
         });
     }
 
-    /// Direct stream could not be decoded (or stopped): try the yt-dlp download.
+    /// The direct stream could not be decoded. No fallback: show the error.
     pub(super) fn fallback_after_stream_error(&mut self, id: &str) {
         if !litetune_core::is_online_id(id) {
             return;
         }
-        let Some(track) = self.online.get(id).cloned() else {
-            return;
-        };
-        let Some(yt) = self.yt_dlp.clone() else {
-            self.audio.stop();
-            self.set_online_error(
-                "YouTube did not return audio for this track.",
-                "The stream could not be decoded, and yt-dlp is not set up as a fallback.",
-            );
-            return;
-        };
-        self.cancel_online();
-        self.seeking = None;
         self.audio.stop();
-        self.online_pending = Some(id.to_string());
-        self.flash("Stream failed. Downloading with yt-dlp...");
-        let slot = self.online_slot.clone();
-        let (tx, rx) = mpsc::channel();
-        self.online_rx = Some(rx);
-        let id_owned = id.to_string();
-        let video_id = track.video_id.clone();
-        let url = track.url.clone();
-        thread::spawn(move || {
-            let result = download_fallback(
-                &id_owned,
-                &video_id,
-                &url,
-                &yt,
-                &slot,
-                "The direct stream could not be decoded.",
-            );
-            let _ = tx.send(result);
-        });
+        self.set_online_error(
+            "YouTube did not return audio for this track.",
+            "The audio stream could not be decoded.",
+        );
     }
 
     pub(super) fn poll_online(&mut self) {
@@ -121,21 +76,11 @@ impl LiteTuneApp {
                         self.audio.load_stream(id, Box::new(stream), duration);
                         self.flash("Playing from YouTube.");
                     }
-                    OnlineResult::Ready { id, path }
-                        if self.online_pending.as_deref() == Some(id.as_str()) =>
-                    {
-                        self.online_pending = None;
-                        let duration = self.online.get(&id).map(|o| o.duration_ms).unwrap_or(0);
-                        self.audio.load(id, path, duration);
-                        self.flash("Playing from YouTube.");
-                    }
                     OnlineResult::Failed { id, title, detail }
                         if self.online_pending.as_deref() == Some(id.as_str()) =>
                     {
                         self.online_pending = None;
-                        if title != "Cancelled." {
-                            self.set_online_error(title, detail);
-                        }
+                        self.set_online_error(title, detail);
                     }
                     _ => {}
                 }
@@ -149,63 +94,24 @@ impl LiteTuneApp {
     }
 }
 
-/// Worker: open the direct stream, or fall back to a yt-dlp download.
-fn play_online(
-    id: &str,
-    video_id: &str,
-    url: &str,
-    yt_dlp: Option<&Path>,
-    slot: &ChildSlot,
-) -> OnlineResult {
-    match open_direct_stream(video_id) {
+/// Worker: ask YouTube for a direct audio stream.
+fn play_online(id: &str, video_id: &str, cookies: Option<String>) -> OnlineResult {
+    match open_direct_stream(video_id, cookies.as_deref()) {
         Ok(direct) => OnlineResult::Stream {
             id: id.to_string(),
             stream: direct.stream,
             duration_ms: direct.duration_ms,
         },
-        Err(direct_err) => match yt_dlp {
-            Some(yt) => download_fallback(id, video_id, url, yt, slot, &direct_err),
-            None => OnlineResult::Failed {
-                id: id.to_string(),
-                title: "YouTube did not return audio for this track.".to_string(),
-                detail: format!(
-                    "{direct_err}\n\nTo use yt-dlp as a fallback, set its path in the Search tab."
-                ),
-            },
-        },
-    }
-}
-
-fn download_fallback(
-    id: &str,
-    video_id: &str,
-    url: &str,
-    yt_dlp: &Path,
-    slot: &ChildSlot,
-    direct_err: &str,
-) -> OnlineResult {
-    match download(yt_dlp, video_id, url, slot) {
-        Ok(path) => OnlineResult::Ready {
-            id: id.to_string(),
-            path,
-        },
-        Err(fail) => {
-            if fail.summary == "Cancelled." {
-                return OnlineResult::Failed {
-                    id: id.to_string(),
-                    title: "Cancelled.".to_string(),
-                    detail: String::new(),
-                };
-            }
-            let ytdlp_text = if fail.detail.trim().is_empty() {
-                fail.summary.trim().to_string()
+        Err(detail) => {
+            let lower = detail.to_lowercase();
+            let title = if lower.contains("not a bot") || lower.contains("sign in") {
+                "YouTube asked for a sign-in check and did not return audio."
             } else {
-                fail.detail.trim().to_string()
+                "YouTube did not return audio for this track."
             };
-            let detail = format!("{direct_err}\n\nFull yt-dlp error text:\n{ytdlp_text}");
             OnlineResult::Failed {
                 id: id.to_string(),
-                title: "YouTube did not return audio for this track.".to_string(),
+                title: title.to_string(),
                 detail,
             }
         }
