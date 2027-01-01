@@ -1,6 +1,8 @@
-//! Online search view: find songs on YouTube with yt-dlp and queue them.
+//! Online search view: find songs on YouTube Music, play them directly and
+//! queue them. yt-dlp is optional and only used as a fallback.
 use super::*;
 use super::widgets::truncate;
+use crate::online::music_search;
 use crate::online::search as run_search;
 
 impl LiteTuneApp {
@@ -10,20 +12,45 @@ impl LiteTuneApp {
             self.flash("Type a song or artist to search for.");
             return;
         }
-        let Some(yt) = self.yt_dlp.clone() else {
-            self.flash("yt-dlp was not found. See the Search tab.");
-            return;
-        };
         self.search_slot.kill();
         self.searching = true;
-        self.search_error = None;
+        self.online_error = None;
         self.search_results.clear();
         let slot = self.search_slot.clone();
+        let yt = self.yt_dlp.clone();
         let (tx, rx) = mpsc::channel();
         self.search_rx = Some(rx);
         thread::spawn(move || {
-            let res = run_search(&yt, &query, &slot);
-            let _ = tx.send(res);
+            let result = match music_search(&query) {
+                Ok(list) => Ok(list),
+                Err(direct_err) => {
+                    let detail = format!("YouTube Music search: {direct_err}");
+                    match yt {
+                        Some(yt) => match run_search(&yt, &query, &slot) {
+                            Ok(list) => Ok(list),
+                            Err(fail) => {
+                                if fail.summary == "Cancelled." {
+                                    return;
+                                }
+                                let ytdlp_text = if fail.detail.trim().is_empty() {
+                                    fail.summary.trim().to_string()
+                                } else {
+                                    fail.detail.trim().to_string()
+                                };
+                                Err((
+                                    "Could not search YouTube Music.".to_string(),
+                                    format!("{detail}\n\nFull yt-dlp error text:\n{ytdlp_text}"),
+                                ))
+                            }
+                        },
+                        None => Err((
+                            "Could not search YouTube Music.".to_string(),
+                            detail,
+                        )),
+                    }
+                }
+            };
+            let _ = tx.send(result);
         });
     }
 
@@ -46,12 +73,10 @@ impl LiteTuneApp {
                         self.online.insert(t.id.clone(), t.clone());
                     }
                     self.search_results = list;
-                    self.search_error = None;
+                    self.online_error = None;
                 }
-                Err(msg) => {
-                    if msg != "Cancelled." {
-                        self.search_error = Some(msg);
-                    }
+                Err((title, detail)) => {
+                    self.set_online_error(title, detail);
                 }
             }
         } else if disconnected {
@@ -61,18 +86,22 @@ impl LiteTuneApp {
     }
 
     pub(super) fn search_view(&mut self, ui: &mut egui::Ui) {
-        // yt-dlp status and settings.
+        // yt-dlp status and settings. yt-dlp is optional now.
         ui.horizontal(|ui| {
             match &self.yt_dlp {
                 Some(p) => {
                     ui.label(
-                        RichText::new(format!("yt-dlp: {}", p.display()))
+                        RichText::new(format!("yt-dlp fallback: {}", p.display()))
                             .color(MUTED)
                             .size(12.0),
                     );
                 }
                 None => {
-                    ui.label(RichText::new("yt-dlp was not found.").color(TEXT).size(13.0));
+                    ui.label(
+                        RichText::new("yt-dlp fallback: not found (optional)")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
                 }
             }
             if ui.button("yt-dlp settings").clicked() {
@@ -81,6 +110,13 @@ impl LiteTuneApp {
         });
         if self.show_ytdlp_settings {
             ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Optional. Direct streaming does not need yt-dlp. LiteTune uses yt-dlp only when YouTube's direct response fails, and as a search fallback.",
+                )
+                .color(MUTED)
+                .size(12.0),
+            );
             ui.label(
                 RichText::new(
                     "Path to yt-dlp.exe. Leave it empty to look next to litetune.exe and on PATH.",
@@ -113,38 +149,30 @@ impl LiteTuneApp {
                     }
                 }
             });
-            ui.add_space(4.0);
-            ui.separator();
-        }
-
-        if self.yt_dlp.is_none() {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Online search needs yt-dlp. It is a free tool that downloads audio from YouTube.")
-                    .color(TEXT)
-                    .size(13.0),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("1. Download yt-dlp.exe from the releases page:")
+            if self.yt_dlp.is_none() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("To use yt-dlp as a fallback, download yt-dlp.exe from:")
+                        .color(MUTED)
+                        .size(12.0),
+                );
+                ui.label(RichText::new(YT_DLP_URL).color(ACCENT).size(12.0));
+                ui.label(
+                    RichText::new(
+                        "Put it next to litetune.exe or set the path above, then click \"Check again\".",
+                    )
                     .color(MUTED)
-                    .size(13.0),
-            );
-            ui.label(RichText::new(format!("   {YT_DLP_URL}")).color(ACCENT).size(13.0));
-            ui.label(
-                RichText::new("2. Put yt-dlp.exe next to litetune.exe, or set its path in yt-dlp settings.")
-                    .color(MUTED)
-                    .size(13.0),
-            );
-            ui.label(RichText::new("3. Click \"Check again\".").color(MUTED).size(13.0));
-            ui.add_space(8.0);
-            if ui.button("Check again").clicked() {
-                self.refresh_ytdlp();
-                if self.yt_dlp.is_none() {
-                    self.flash("yt-dlp was still not found.");
+                    .size(12.0),
+                );
+                if ui.button("Check again").clicked() {
+                    self.refresh_ytdlp();
+                    if self.yt_dlp.is_none() {
+                        self.flash("yt-dlp was still not found.");
+                    }
                 }
             }
-            return;
+            ui.add_space(4.0);
+            ui.separator();
         }
 
         // Search box.
@@ -170,16 +198,55 @@ impl LiteTuneApp {
             self.start_search();
         }
 
-        if let Some(err) = self.search_error.clone() {
+        // Last error: stays until the user clicks it away or starts a new search.
+        if let Some((title, detail)) = self.online_error.clone() {
+            ui.add_space(6.0);
+            let mut dismiss = false;
+            Frame::new()
+                .fill(PANEL)
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    let resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{title}  (click to close)"))
+                                .color(Color32::from_rgb(230, 140, 120))
+                                .size(13.0),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if resp.clicked() {
+                        dismiss = true;
+                    }
+                    if !detail.trim().is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Details:").color(MUTED).size(11.5));
+                        egui::ScrollArea::vertical()
+                            .id_salt("online_error_detail")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(detail.trim())
+                                            .color(MUTED)
+                                            .size(11.0)
+                                            .monospace(),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        if ui.small_button("Close message").clicked() {
+                            dismiss = true;
+                        }
+                    }
+                });
+            if dismiss {
+                self.online_error = None;
+            }
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(err)
-                    .color(Color32::from_rgb(230, 140, 120))
-                    .size(13.0),
-            );
         }
+
         if self.search_results.is_empty() {
-            if !self.searching && self.search_error.is_none() {
+            if !self.searching && self.online_error.is_none() {
                 ui.add_space(20.0);
                 ui.label(
                     RichText::new("Type a song or artist and press Search.").color(MUTED),
@@ -195,7 +262,7 @@ impl LiteTuneApp {
                 play_all = true;
             }
             ui.label(
-                RichText::new("Double-click a row to play. Online search is unofficial and needs an internet connection.")
+                RichText::new("Double-click a row to play. Direct streaming from YouTube Music is unofficial and needs an internet connection.")
                     .color(MUTED)
                     .size(11.0),
             );
