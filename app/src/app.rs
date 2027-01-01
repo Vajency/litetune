@@ -148,6 +148,8 @@ pub struct LiteTuneApp {
     search_rx: Option<Receiver<Result<Vec<OnlineTrack>, (String, String)>>>,
     online_rx: Option<Receiver<OnlineResult>>,
     online_pending: Option<String>,
+    /// Online track that already used its one retry, so it does not loop.
+    online_retried: Option<String>,
 
     _hotkeys: Option<GlobalHotKeyManager>,
     hotkey_ids: Vec<(u32, HotkeyAction)>,
@@ -221,6 +223,7 @@ impl LiteTuneApp {
             search_rx: None,
             online_rx: None,
             online_pending: None,
+            online_retried: None,
             _hotkeys: hotkeys,
             hotkey_ids,
         };
@@ -300,7 +303,16 @@ impl LiteTuneApp {
             match self.audio.events().try_recv() {
                 Ok(Event::Ended(id)) => self.on_track_ended(&id),
                 Ok(Event::Error(msg)) => self.flash(msg),
-                Ok(Event::StreamFailed(id)) => self.fallback_after_stream_error(&id),
+                Ok(Event::StreamFailed(id)) => {
+                    if litetune_core::is_online_id(&id)
+                        && self.online_retried.as_deref() != Some(id.as_str())
+                    {
+                        self.online_retried = Some(id.clone());
+                        self.play_id(&id);
+                    } else {
+                        self.fallback_after_stream_error(&id);
+                    }
+                }
                 Err(_) => break,
             }
         }

@@ -11,6 +11,9 @@ impl LiteTuneApp {
     }
 
     pub(super) fn play_id(&mut self, id: &str) {
+        if self.online_retried.as_deref() != Some(id) {
+            self.online_retried = None;
+        }
         if litetune_core::is_online_id(id) {
             self.start_online_playback(id);
             return;

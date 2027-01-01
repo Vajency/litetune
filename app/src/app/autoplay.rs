@@ -6,6 +6,19 @@ impl LiteTuneApp {
         if self.queue.current_id() != Some(id) {
             return;
         }
+        // Online track that ended well before its duration: retry once with a
+        // fresh stream URL instead of skipping to the next track.
+        if litetune_core::is_online_id(id) {
+            let duration = self.track_info(id).map(|t| t.duration_ms).unwrap_or(0);
+            let pos = self.audio.status().position_ms;
+            if duration > 0 && pos + 10_000 < duration {
+                if self.online_retried.as_deref() != Some(id) {
+                    self.online_retried = Some(id.to_string());
+                    self.play_id(id);
+                    return;
+                }
+            }
+        }
         if let Some(next) = self.queue.advance(true) {
             self.play_id(&next);
             return;
