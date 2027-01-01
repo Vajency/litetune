@@ -49,40 +49,36 @@ jobs:
         with:
           name: "LiteTune ${{ github.ref_name }}"
           body: |
-            ayo here. v0.4.0 is up.
+            ayo here. v0.4.1 is up.
 
-            what changed:
-            - no more yt-dlp. i removed it fully. no yt-dlp button, no
-              "fallback not found" line, no folder to set, no downloads to
-              disk. nothing runs outside litetune now.
-            - online songs play straight from youtube. litetune asks several
-              youtube players at the same time and takes the first one that
-              gives audio. one slow one cant hold it up anymore.
-            - each client gets a real visitor id, and if youtube asks for a
-              sign in check it tries once more with fresh ids.
-            - the "starting..." state shows while it connects. if a track
-              fails you get one plain line and the full details in the search
-              tab, no yt-dlp junk in it.
-            - everything else is the same: local files, spotify import,
-              playlists, media keys, search.
+            what was wrong in v0.4.0: songs cut off early and jumped to the
+            next one, often around 20 seconds in. the stream reader stopped
+            after the first 1 mb chunk when youtube did not send a file size,
+            so playback ended way before the real song did. also the player
+            could call a track "finished" on a short buffer dip, which skipped
+            early too.
 
-            honest bit: this is unofficial. youtube still throws "sign in to
-            confirm youre not a bot" at some ip addresses. if that hits you,
-            turn on "use my browser's youtube cookies" in the search tab.
-            litetune then reads only youtube.com cookies from chrome, edge,
-            firefox or brave that you already have and sends them with the
-            request. no login screen, nothing typed. if it still fails, copy
-            the line and the details and send them to me.
+            what changed in this zip:
+            - the stream now keeps fetching chunks until the server says the
+              file is done, even when no size is given. no more 20 second cut.
+            - an empty buffer has to last about half a second before a track
+              is treated as finished, so a slow network does not skip songs.
+            - if a youtube stream fails or ends way too early, litetune retries
+              the same track once with a fresh stream url before moving on.
+            - a real failure still shows one plain line and full details in the
+              search tab.
+
+            honest bit: i could not run the windows build here, so this was
+            checked by logic and the ci build, not on a real pc. ayo will
+            test it on his machine. if it still cuts off, copy the line and
+            the details from the search tab and send them to me.
 
             how to try:
             1. download litetune-windows-x64.zip and unzip it.
             2. run litetune.exe.
-            3. open the search tab. (optional) tick "use my browser's
-               youtube cookies".
-            4. type a song and press search.
-            5. double click a normal song. wait a second, it should start.
-            6. if it shows an error, copy the line and the details and send
-               them to me.
+            3. open the search tab, search a song, double click it.
+            4. let it play all the way through.
 
             needs windows 10 or newer, 64 bit. mit license.
+
           files: litetune-windows-x64.zip
