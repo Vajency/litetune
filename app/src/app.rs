@@ -361,8 +361,8 @@ impl LiteTuneApp {
                 self.flash("Added to queue (play next).");
             }
             RowAction::AddToQueue => {
-                if let Some(start) = self.queue.append(&[id]) {
-                    self.play_id(&id);
+                if let Some(start) = self.queue.append(&[id.clone()]) {
+                    self.play_id(&start);
                 }
                 self.flash("Added to queue.");
             }
