@@ -49,29 +49,36 @@ jobs:
         with:
           name: "LiteTune ${{ github.ref_name }}"
           body: |
-            ayo here. v0.4.1 is up.
+            ayo here. v0.4.2 is up.
 
-            what was wrong in v0.4.0: songs cut off early and jumped to the
-            next one, often around 20 seconds in. the stream reader stopped
-            after the first 1 mb chunk when youtube did not send a file size,
-            so playback ended way before the real song did. also the player
-            could call a track "finished" on a short buffer dip, which skipped
-            early too.
+            what was wrong in v0.4.1: songs still cut off after roughly a
+            minute, sometimes jumping to the next song and sometimes stopping
+            entirely. the cause was the android_vr youtube client: its stream
+            urls are fine for the first chunk but return http 403 once a range
+            reaches past about 60 to 76 seconds, so playback died mid-song. the
+            stream reader also gave up on the first dropped connection instead
+            of resuming.
 
             what changed in this zip:
-            - the stream now keeps fetching chunks until the server says the
-              file is done, even when no size is given. no more 20 second cut.
-            - an empty buffer has to last about half a second before a track
-              is treated as finished, so a slow network does not skip songs.
-            - if a youtube stream fails or ends way too early, litetune retries
-              the same track once with a fresh stream url before moving on.
-            - a real failure still shows one plain line and full details in the
+            - removed the android_vr client from the candidate list, so a stream
+              that plays past the first minute is chosen.
+            - android and ios player requests now send params=2amb, which is
+              what makes their stream urls complete.
+            - the stream reader now reconnects with a range request from where it
+              stopped when the connection drops, up to a few tries.
+            - if a url expired, it fetches a fresh url for the same track and
+              seeks back to the current position.
+            - a track is only treated as finished when it really reached its end;
+              an early end retries the same track a few times before moving on.
+            - if a song still stops early, the now playing bar shows a short
+              plain message with what failed, and full details stay in the
               search tab.
 
             honest bit: i could not run the windows build here, so this was
-            checked by logic and the ci build, not on a real pc. ayo will
-            test it on his machine. if it still cuts off, copy the line and
-            the details from the search tab and send them to me.
+            checked by logic and the ci build, not on a real pc. ayo will test
+            it on his machine. if it still cuts off, copy the line and the
+            details from the search tab or the now playing bar and send them
+            to me.
 
             how to try:
             1. download litetune-windows-x64.zip and unzip it.
