@@ -40,6 +40,9 @@ pub struct PlayerClient {
     pub android_sdk: Option<u32>,
     /// `thirdParty.embedUrl` for embedded players.
     pub embed_url: Option<&'static str>,
+    /// Top-level `params` value sent in the player request body. Some clients
+    /// need `2AMB` to return stream URLs that play past the first minute.
+    pub player_params: Option<&'static str>,
 }
 
 const VISIONOS_UA: &str = "com.google.visionos.youtube/1.04(RealityDevice17,1; U; CPU visionOS 26_6_0 like Mac OS X; en_US)";
@@ -73,6 +76,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: Some("26.6.0.23O770"),
         android_sdk: None,
         embed_url: None,
+        player_params: None,
     },
     PlayerClient {
         key: "visionos_safari",
@@ -89,22 +93,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: Some("26.5.23O471"),
         android_sdk: None,
         embed_url: None,
-    },
-    PlayerClient {
-        key: "android_vr",
-        client_name: "ANDROID_VR",
-        number: "28",
-        client_version: "1.64.34",
-        user_agent: ANDROID_VR_UA,
-        googleapis: false,
-        client_screen: None,
-        platform: None,
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: Some("Android"),
-        os_version: Some("12"),
-        android_sdk: Some(32),
-        embed_url: None,
+        player_params: None,
     },
     PlayerClient {
         key: "ios",
@@ -121,6 +110,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: Some("18.3.2.22D82"),
         android_sdk: None,
         embed_url: None,
+        player_params: Some("2AMB"),
     },
     PlayerClient {
         key: "web_embedded",
@@ -137,6 +127,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: None,
         android_sdk: None,
         embed_url: Some("https://www.youtube.com/"),
+        player_params: None,
     },
     PlayerClient {
         key: "tv_simply",
@@ -153,6 +144,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: None,
         android_sdk: None,
         embed_url: None,
+        player_params: None,
     },
     PlayerClient {
         key: "mweb",
@@ -169,6 +161,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: None,
         android_sdk: None,
         embed_url: None,
+        player_params: None,
     },
     PlayerClient {
         key: "android",
@@ -185,6 +178,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: Some("15"),
         android_sdk: Some(35),
         embed_url: None,
+        player_params: Some("2AMB"),
     },
     PlayerClient {
         key: "web_safari",
@@ -201,6 +195,7 @@ pub const PLAYER_CLIENTS: &[PlayerClient] = &[
         os_version: None,
         android_sdk: None,
         embed_url: None,
+        player_params: None,
     },
 ];
 
@@ -256,15 +251,18 @@ impl PlayerClient {
         if let Some(url) = self.embed_url {
             context.insert("thirdParty".into(), json!({ "embedUrl": url }));
         }
-        json!({
+        let mut body = json!({
             "context": Value::Object(context),
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
             "cpn": cpn,
             "playbackContext": { "contentPlaybackContext": { "html5Preplay": false } }
-        })
-        .to_string()
+        });
+        if let Some(params) = self.player_params {
+            body["params"] = json!(params);
+        }
+        body.to_string()
     }
 
     /// Full player endpoint URL. VISIONOS also sends `t` and `id` in the query.

@@ -129,19 +129,61 @@ use serde_json::Value;
         assert_eq!(search["params"], YT_SONGS_FILTER);
         assert_eq!(search["context"]["client"]["clientName"], "WEB_REMIX");
 
-        assert_eq!(PLAYER_CLIENTS.len(), 4);
+        assert!(PLAYER_CLIENTS.len() >= 8);
+        let keys: Vec<&str> = PLAYER_CLIENTS.iter().map(|c| c.key).collect();
+        assert_eq!(keys[0], "visionos");
+        assert!(keys.contains(&"ios"));
+        assert!(keys.contains(&"web_embedded"));
+
+        let cpn = generate_cpn();
+        assert_eq!(cpn.len(), 16);
+        assert!(cpn
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_ne!(generate_cpn(), generate_cpn());
+
         for client in PLAYER_CLIENTS {
             assert!(!client.number.is_empty());
             assert!(!client.client_version.is_empty());
+            let visitor: Value = serde_json::from_str(&client.visitor_body()).unwrap();
+            assert_eq!(
+                visitor["context"]["client"]["clientName"],
+                client.client_name
+            );
+            assert_eq!(
+                visitor["context"]["client"]["clientVersion"],
+                client.client_version
+            );
             let body: Value =
-                serde_json::from_str(&client.player_body("dQw4w9WgXcQ", Some("visitor-1"))).unwrap();
+                serde_json::from_str(&client.player_body("dQw4w9WgXcQ", Some("visitor-1"), &cpn))
+                    .unwrap();
             assert_eq!(body["videoId"], "dQw4w9WgXcQ");
-            assert_eq!(body["context"]["client"]["clientVersion"], client.client_version);
+            assert_eq!(body["cpn"], cpn);
+            assert_eq!(
+                body["context"]["client"]["clientVersion"],
+                client.client_version
+            );
             assert_eq!(body["context"]["client"]["visitorData"], "visitor-1");
             assert!(body["context"]["client"]["clientName"].is_string());
+            if let Some(embed) = client.embed_url {
+                assert_eq!(body["context"]["thirdParty"]["embedUrl"], embed);
+            }
+            let url = client.player_url("abc", 1700000000000);
+            if client.googleapis {
+                assert!(url.starts_with("https://youtubei.googleapis.com/youtubei/v1/player?"));
+                assert!(url.contains("&id=abc"));
+                assert!(client.visitor_url().starts_with("https://youtubei.googleapis.com/"));
+            } else {
+                assert!(url.starts_with("https://www.youtube.com/youtubei/v1/player?"));
+                assert!(client.visitor_url().starts_with("https://www.youtube.com/"));
+            }
         }
-        let plain: Value =
-            serde_json::from_str(&PLAYER_CLIENTS[0].player_body("abc", None)).unwrap();
+        let plain: Value = serde_json::from_str(&PLAYER_CLIENTS[0].player_body("abc", None, &cpn))
+            .unwrap();
         assert!(plain["context"]["client"].get("visitorData").is_none());
+        let visionos: Value = serde_json::from_str(&PLAYER_CLIENTS[0].player_body("abc", Some("v"), &cpn)).unwrap();
+        assert_eq!(visionos["context"]["client"]["clientScreen"], "WATCH");
+        assert_eq!(visionos["context"]["client"]["osName"], "visionOS");
+        assert_eq!(visionos["context"]["client"]["deviceModel"], "RealityDevice17,1");
     }
 }
