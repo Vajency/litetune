@@ -7,7 +7,12 @@
 //!   every request asks for a bounded chunk (1 MiB).
 //! - googlevideo answers HTTP 403 when header names are lowercase, so the HTTP
 //!   client must keep the header name case (minreq does; ureq 3 does not).
+//! - A dropped or expired connection is retried in place with a Range request
+//!   from the current byte offset, so one bad chunk does not end the song.
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 /// Reader that can be sent to the audio thread and decoded by rodio.
 pub trait ReadSeek: Read + Seek + Send {}
@@ -19,6 +24,8 @@ const CHUNK: u64 = 1024 * 1024;
 /// track does not use more RAM than this.
 const KEEP_BYTES: usize = 4 * 1024 * 1024;
 const TRIM_AT: usize = 8 * 1024 * 1024;
+
+type UrlRefresh = Arc<dyn Fn() -> Result<(String, Option<u64>), String> + Send + Sync>;
 
 pub struct HttpStream {
     url: String,
@@ -37,6 +44,10 @@ pub struct HttpStream {
     finished: bool,
     /// True when the current chunk delivered at least one byte.
     got_data: bool,
+    /// Fetches a fresh stream URL and size when the current URL expires.
+    refresh: Option<UrlRefresh>,
+    /// How many times the URL has already been refreshed for this song.
+    refresh_attempts: u8,
 }
 
 impl HttpStream {
@@ -47,6 +58,7 @@ impl HttpStream {
         user_agent: &str,
         total: Option<u64>,
         cookies: Option<&str>,
+        refresh: Option<UrlRefresh>,
     ) -> Result<Self, String> {
         let mut stream = Self {
             url: url.to_string(),
@@ -59,6 +71,8 @@ impl HttpStream {
             total: total.filter(|n| *n > 0),
             finished: false,
             got_data: false,
+            refresh,
+            refresh_attempts: 0,
         };
         stream.open_range(0)?;
         let mut probe = [0u8; 1];
@@ -72,76 +86,126 @@ impl HttpStream {
         }
     }
 
+    /// The stream URL currently in use.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The file size when known.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
     /// Send a GET with `Range: bytes=<start>-<end>` and keep the body reader.
     fn open_range(&mut self, start: u64) -> Result<(), String> {
-        if let Some(total) = self.total {
-            if start >= total {
-                self.finished = true;
-                self.stream = None;
-                return Ok(());
-            }
-        }
-        let end = match self.total {
-            Some(total) => start.saturating_add(CHUNK - 1).min(total - 1),
-            None => start.saturating_add(CHUNK - 1),
-        };
-        let mut req = minreq::get(&self.url)
-            .with_header("User-Agent", &self.user_agent)
-            .with_header("Range", format!("bytes={start}-{end}"))
-            .with_header("Accept-Encoding", "identity")
-            .with_timeout(20);
-        if let Some(cookies) = &self.cookies {
-            req = req.with_header("Cookie", cookies);
-        }
-        let mut resp = req.send_lazy()
-            .map_err(|e| format!("Could not reach the YouTube audio server: {e}"))?;
-        let status = resp.status_code;
-        if status == 416 {
-            self.finished = true;
-            self.stream = None;
-            return Ok(());
-        }
-        if status != 200 && status != 206 {
-            return Err(format!("The YouTube audio server answered HTTP {status}."));
-        }
-        if let Some(total) = resp
-            .headers
-            .get("content-range")
-            .and_then(|v| v.rsplit('/').next())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            self.total = Some(total);
-        }
-        // A 200 answer carries the whole (or remaining) body: its
-        // content-length is a real file size, so remember it.
-        if status == 200 {
-            if let Some(cl) = resp
-                .headers
-                .get("content-length")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
-                if self.total.is_none() {
-                    self.total = Some(start.saturating_add(cl));
-                }
-            }
-        }
-        if status == 200 && start > 0 {
-            // Server ignored Range and sent the whole file from the start.
-            let mut left = start;
-            let mut sink = [0u8; 16 * 1024];
-            while left > 0 {
-                let want = (left as usize).min(sink.len());
-                let n = resp
-                    .read(&mut sink[..want])
-                    .map_err(|e| format!("Could not skip in the audio stream: {e}"))?;
-                if n == 0 {
+        let mut refreshed_this_request = false;
+        loop {
+            if let Some(total) = self.total {
+                if start >= total {
                     self.finished = true;
                     self.stream = None;
                     return Ok(());
                 }
-                left -= n as u64;
             }
+            let end = match self.total {
+                Some(total) => start.saturating_add(CHUNK - 1).min(total - 1),
+                None => start.saturating_add(CHUNK - 1),
+            };
+            let mut req = minreq::get(&self.url)
+                .with_header("User-Agent", &self.user_agent)
+                .with_header("Range", format!("bytes={start}-{end}"))
+                .with_header("Accept-Encoding", "identity")
+                .with_timeout(20);
+            if let Some(cookies) = &self.cookies {
+                req = req.with_header("Cookie", cookies);
+            }
+            let mut resp = req
+                .send_lazy()
+                .map_err(|e| format!("Could not reach the YouTube audio server: {e}"))?;
+            let status = resp.status_code;
+            if status == 416 {
+                self.finished = true;
+                self.stream = None;
+                return Ok(());
+            }
+            // An expired or gated URL comes back as HTTP 403. Try once with a
+            // fresh URL before giving up.
+            if status == 403 && !refreshed_this_request && self.refresh_attempts < 3 {
+                if let Some(refresh) = self.refresh.clone() {
+                    self.refresh_attempts += 1;
+                    refreshed_this_request = true;
+                    match refresh() {
+                        Ok((new_url, new_total)) => {
+                            self.url = new_url;
+                            if let Some(total) = new_total.filter(|n| *n > 0) {
+                                self.total = Some(total);
+                            }
+                            self.stream = None;
+                            self.data.clear();
+                            self.got_data = false;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if status != 200 && status != 206 {
+                return Err(format!("The YouTube audio server answered HTTP {status}."));
+            }
+            if let Some(total) = resp
+                .headers
+                .get("content-range")
+                .and_then(|v| v.rsplit('/').next())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                self.total = Some(total);
+            }
+            // A 200 answer carries the whole (or remaining) body: its
+            // content-length is a real file size, so remember it.
+            if status == 200 {
+                if let Some(cl) = resp
+                    .headers
+                    .get("content-length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                {
+                    if self.total.is_none() {
+                        self.total = Some(start.saturating_add(cl));
+                    }
+                }
+            }
+            if status == 200 && start > 0 {
+                // Server ignored Range and sent the whole file from the start.
+                let mut left = start;
+                let mut sink = [0u8; 16 * 1024];
+                while left > 0 {
+                    let want = (left as usize).min(sink.len());
+                    let n = resp
+                        .read(&mut sink[..want])
+                        .map_err(|e| format!("Could not skip in the audio stream: {e}"))?;
+                    if n == 0 {
+                        self.finished = true;
+                        self.stream = None;
+                        return Ok(());
+                    }
+                    left -= n as u64;
+                }
+            }
+            if let Some(total) = self.total {
+                if start >= total {
+                    self.finished = true;
+                    self.stream = None;
+                    return Ok(());
+                }
+            }
+            self.base = start;
+            self.data.clear();
+            self.stream = Some(resp);
+            self.got_data = false;
+            return Ok(());
         }
+    }
+
+    fn reopen(&mut self, start: u64) -> Result<(), String> {
         if let Some(total) = self.total {
             if start >= total {
                 self.finished = true;
@@ -149,11 +213,19 @@ impl HttpStream {
                 return Ok(());
             }
         }
-        self.base = start;
-        self.data.clear();
-        self.stream = Some(resp);
-        self.got_data = false;
-        Ok(())
+        let mut last = String::from("The audio stream stopped.");
+        for _ in 0..3 {
+            match self.open_range(start) {
+                Ok(()) => {
+                    if self.finished || self.stream.is_some() {
+                        return Ok(());
+                    }
+                }
+                Err(err) => last = err,
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        Err(last)
     }
 
     fn trim_memory(&mut self) {
@@ -184,12 +256,18 @@ impl Read for HttpStream {
             }
             let end = self.base + self.data.len() as u64;
             if self.pos < self.base || self.pos > end {
-                self.open_range(self.pos)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
-                if self.finished {
-                    return Ok(0);
+                match self.reopen(self.pos) {
+                    Ok(()) => {
+                        if self.finished {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    Err(msg) => {
+                        self.finished = true;
+                        return Err(io::Error::new(io::ErrorKind::Other, msg));
+                    }
                 }
-                continue;
             }
             let offset = (self.pos - self.base) as usize;
             if offset < self.data.len() {
@@ -201,26 +279,40 @@ impl Read for HttpStream {
             }
             // Need more bytes from the open response.
             let Some(stream) = self.stream.as_mut() else {
-                if self.finished {
-                    return Ok(0);
+                match self.reopen(self.pos) {
+                    Ok(()) => {
+                        if self.finished {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                    Err(msg) => {
+                        self.finished = true;
+                        return Err(io::Error::new(io::ErrorKind::Other, msg));
+                    }
                 }
-                self.open_range(self.pos)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::Other, msg))?;
-                if self.finished {
-                    return Ok(0);
-                }
-                continue;
             };
             let mut tmp = [0u8; 16 * 1024];
             let want = buf.len().min(tmp.len());
             match stream.read(&mut tmp[..want]) {
                 Ok(0) => {
-                    // This bounded chunk is done.
+                    // This bounded chunk is done, or the connection closed.
                     self.stream = None;
                     if !self.got_data && self.total.is_none() {
-                        // A chunk that delivered nothing means the file is done.
-                        self.finished = true;
-                        return Ok(0);
+                        // Nothing came back: try to reopen once before calling
+                        // the song finished.
+                        match self.reopen(self.pos) {
+                            Ok(()) => {
+                                if self.finished {
+                                    return Ok(0);
+                                }
+                                continue;
+                            }
+                            Err(msg) => {
+                                self.finished = true;
+                                return Err(io::Error::new(io::ErrorKind::Other, msg));
+                            }
+                        }
                     }
                     self.got_data = false;
                     if let Some(total) = self.total {
@@ -229,8 +321,7 @@ impl Read for HttpStream {
                             return Ok(0);
                         }
                     }
-                    // Ask for the next chunk if the track is not finished.
-                    match self.open_range(self.pos) {
+                    match self.reopen(self.pos) {
                         Ok(()) => {
                             if self.finished {
                                 return Ok(0);
@@ -253,10 +344,21 @@ impl Read for HttpStream {
                 }
                 Err(err) => {
                     self.stream = None;
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("The audio stream stopped: {err}"),
-                    ));
+                    match self.reopen(self.pos) {
+                        Ok(()) => {
+                            if self.finished {
+                                return Ok(0);
+                            }
+                            continue;
+                        }
+                        Err(msg) => {
+                            self.finished = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!("The audio stream stopped: {msg} ({err})"),
+                            ));
+                        }
+                    }
                 }
             }
         }
