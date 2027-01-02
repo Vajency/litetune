@@ -11,12 +11,15 @@ impl LiteTuneApp {
         if litetune_core::is_online_id(id) {
             let duration = self.track_info(id).map(|t| t.duration_ms).unwrap_or(0);
             let pos = self.audio.status().position_ms;
-            if duration > 0 && pos + 10_000 < duration {
-                if self.online_retried.as_deref() != Some(id) {
-                    self.online_retried = Some(id.to_string());
-                    self.play_id(id);
-                    return;
+            if duration > 0 && pos + 10_000 < duration && self.online_retry_left > 0 {
+                self.online_retry_left -= 1;
+                self.online_retrying = true;
+                self.play_id(id);
+                self.online_retrying = false;
+                if pos > 0 {
+                    self.seeking = Some(pos);
                 }
+                return;
             }
         }
         if let Some(next) = self.queue.advance(true) {

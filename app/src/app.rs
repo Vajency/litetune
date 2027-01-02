@@ -148,8 +148,10 @@ pub struct LiteTuneApp {
     search_rx: Option<Receiver<Result<Vec<OnlineTrack>, (String, String)>>>,
     online_rx: Option<Receiver<OnlineResult>>,
     online_pending: Option<String>,
-    /// Online track that already used its one retry, so it does not loop.
-    online_retried: Option<String>,
+    /// Retries left for the online track now playing.
+    online_retry_left: u8,
+    /// True while a retry is being started, so play_id does not reset the counter.
+    online_retrying: bool,
 
     _hotkeys: Option<GlobalHotKeyManager>,
     hotkey_ids: Vec<(u32, HotkeyAction)>,
@@ -223,7 +225,8 @@ impl LiteTuneApp {
             search_rx: None,
             online_rx: None,
             online_pending: None,
-            online_retried: None,
+            online_retry_left: 3,
+            online_retrying: false,
             _hotkeys: hotkeys,
             hotkey_ids,
         };
@@ -304,11 +307,15 @@ impl LiteTuneApp {
                 Ok(Event::Ended(id)) => self.on_track_ended(&id),
                 Ok(Event::Error(msg)) => self.flash(msg),
                 Ok(Event::StreamFailed(id)) => {
-                    if litetune_core::is_online_id(&id)
-                        && self.online_retried.as_deref() != Some(id.as_str())
-                    {
-                        self.online_retried = Some(id.clone());
+                    if litetune_core::is_online_id(&id) && self.online_retry_left > 0 {
+                        self.online_retry_left -= 1;
+                        let pos = self.audio.status().position_ms;
+                        self.online_retrying = true;
                         self.play_id(&id);
+                        self.online_retrying = false;
+                        if pos > 0 {
+                            self.seeking = Some(pos);
+                        }
                     } else {
                         self.fallback_after_stream_error(&id);
                     }
@@ -355,7 +362,7 @@ impl LiteTuneApp {
             }
             RowAction::AddToQueue => {
                 if let Some(start) = self.queue.append(&[id]) {
-                    self.play_id(&start);
+                    self.play_id(&id);
                 }
                 self.flash("Added to queue.");
             }

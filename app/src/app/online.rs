@@ -74,6 +74,9 @@ impl LiteTuneApp {
                         let known = self.online.get(&id).map(|o| o.duration_ms).unwrap_or(0);
                         let duration = if duration_ms > 0 { duration_ms } else { known };
                         self.audio.load_stream(id, Box::new(stream), duration);
+                        if let Some(ms) = self.seeking.take() {
+                            self.audio.seek(ms);
+                        }
                         self.flash("Playing from YouTube.");
                     }
                     OnlineResult::Failed { id, title, detail }

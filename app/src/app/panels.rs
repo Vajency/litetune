@@ -143,6 +143,27 @@ impl LiteTuneApp {
                                         )
                                         .truncate(),
                                     );
+                                    if let Some((title, _)) = &self.online_error {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(230, 140, 120)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    } else if let Some((msg, at)) = &self.message {
+                                        if at.elapsed() < Duration::from_secs(8) {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(msg)
+                                                        .size(11.0)
+                                                        .color(MUTED),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    }
                                 }
                                 None => {
                                     ui.label(RichText::new("Nothing playing").color(MUTED));
