@@ -215,7 +215,15 @@ fn try_client(
     } else {
         None
     };
-    let stream = HttpStream::open(&audio.url, client.user_agent, total, cookies)?;
+    let video_id_owned = video_id.to_string();
+    let cookies_owned = cookies.map(|c| c.to_string());
+    let refresh = Arc::new(move || {
+        let direct = open_direct_stream(&video_id_owned, cookies_owned.as_deref())?;
+        let url = direct.stream.url().to_string();
+        let total = direct.stream.total();
+        Ok((url, total))
+    });
+    let stream = HttpStream::open(&audio.url, client.user_agent, total, cookies, Some(refresh))?;
     Ok(DirectStream {
         stream,
         duration_ms: audio.duration_ms,
